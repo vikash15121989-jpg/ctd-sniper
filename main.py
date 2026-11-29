@@ -8,8 +8,11 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
+START_ENTRY_DATE = "2025-01-01"
+END_ENTRY_DATE = "2026-12-31"
+
 print(
-    "=== CTD_SNIPER BACKTEST: RIGHT-TO-LEFT SWING + TIME SYMMETRY"
+    "=== CTD_SNIPER BACKTEST (2025-2026 ONLY): RTL SWING + TIME SYMMETRY"
     " (rec >= fall) ==="
 )
 
@@ -193,7 +196,7 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_rtl_symmetry(
+def backtest_rtl_symmetry_2025_2026(
     symbol,
     lookback=3,
     rr_ratio=2.0,
@@ -269,9 +272,14 @@ def backtest_rtl_symmetry(
       d_ema200 = float(ema200[k])
       d_avg_to = float(avg_to[k])
       curr_dt = dates[k]
+      entry_str = curr_dt.strftime("%Y-%m-%d")
 
       prior_max = running_max_high
       running_max_high = max(running_max_high, d_high)
+
+      # Only evaluate entries within 2025-2026
+      if not (START_ENTRY_DATE <= entry_str <= END_ENTRY_DATE):
+        continue
 
       if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
         continue
@@ -307,7 +315,7 @@ def backtest_rtl_symmetry(
                 "Fall_M": sw["fall_months"],
                 "Rec_M": sw["recovery_months"],
                 "Swing_Lvl": round(sw_lvl, 2),
-                "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
+                "Entry_Date": entry_str,
                 "Exit_Date": exit_dt,
                 "Entry_Price": round(d_close, 2),
                 "SL_Price": round(sl_price, 2),
@@ -323,12 +331,12 @@ def backtest_rtl_symmetry(
 
 
 # -------------------------------------------------------------
-# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN 2025-2026 BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_rtl_symmetry(
+      backtest_rtl_symmetry_2025_2026(
           sym,
           lookback=3,
           rr_ratio=2.0,
@@ -347,7 +355,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" RIGHT-TO-LEFT SWING + TIME SYMMETRY BACKTEST SUMMARY")
+  print(" RTL SWING + TIME SYMMETRY BACKTEST SUMMARY (2025-2026)")
   print("===========================================================")
   print(
       f" OVERALL          | Trades: {tot:<4} | Wins: {w:<4} | Losses:"
@@ -366,7 +374,7 @@ if all_rows:
     )
   print("===========================================================")
 
-  tab_name = "M_SWING_RTL_SYMMETRY_BACKTEST"
+  tab_name = "M_SWING_RTL_SYMMETRY_2025_2026"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -375,7 +383,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "RIGHT-TO-LEFT SWING + TIME SYMMETRY BACKTEST |"
+        "RTL SWING + TIME SYMMETRY BACKTEST (2025-2026) |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
@@ -395,9 +403,9 @@ if all_rows:
         "PnL %",
     ])
     ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"✅ Saved backtest log to '{tab_name}'!")
+    print(f"✅ Saved 2025-2026 backtest log to '{tab_name}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Koi trade nahi mili.")
-        
+  print("⚠️ 2025-2026 mein koi trade nahi mili.")
+    
