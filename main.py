@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER BACKTEST (2025-2026 DIRECT BREAKOUT): RECOVERY MONTHS =="
-    " FALL VS > FALL ==="
+    "=== CTD_SNIPER BACKTEST (2025-2026 DIRECT BREAKOUT): COMBINED"
+    " EQUAL + GREATER THAN FALL ==="
 )
 
 # -------------------------------------------------------------
@@ -110,12 +110,13 @@ def get_bullish_signal(
   return ""
 
 
-def get_first_recent_monthly_swing_time_symmetry(df_m, lookback=3):
+def get_first_recent_monthly_swing_combined_symmetry(df_m, lookback=3):
   """
     1. Right-to-left scan for first monthly swing high (`j`) with `lookback` bars on both sides.
     2. Finds minimum monthly low (`m`) after `j`.
     3. `fall_months = m - j`.
-    4. Finds first monthly breakout (`break_idx > m`) with `recovery_months = break_idx - m >= fall_months`.
+    4. Finds first monthly breakout (`break_idx > m`) with `recovery_months = break_idx - m >= fall_months`
+       (includes both EQUAL_TO_FALL and GREATER_THAN_FALL).
     """
   highs = df_m["High"].values
   lows = df_m["Low"].values
@@ -193,7 +194,7 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_direct_2025_2026(
+def backtest_direct_combined_2025_2026(
     symbol,
     lookback=3,
     rr_ratio=2.0,
@@ -234,7 +235,9 @@ def backtest_direct_2025_2026(
     if len(df_d) < 205 or len(df_m) < (lookback * 2 + 3):
       return rows
 
-    sw = get_first_recent_monthly_swing_time_symmetry(df_m, lookback=lookback)
+    sw = get_first_recent_monthly_swing_combined_symmetry(
+        df_m, lookback=lookback
+    )
     if sw is None:
       return rows
 
@@ -314,12 +317,12 @@ def backtest_direct_2025_2026(
 
 
 # -------------------------------------------------------------
-# 2. RUN 2025-2026 DIRECT BACKTEST & PRINT BUCKET COMPARISON
+# 2. RUN COMBINED BACKTEST & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_direct_2025_2026(
+      backtest_direct_combined_2025_2026(
           sym,
           lookback=3,
           rr_ratio=2.0,
@@ -331,23 +334,22 @@ for sym in STOCKS:
 
 if all_rows:
   df_all = pd.DataFrame(all_rows)
+  tot = len(df_all)
+  w = len(df_all[df_all["Result"] == "WIN"])
+  l = len(df_all[df_all["Result"] == "LOSS"])
+  wr = round((w / tot) * 100, 2)
+  pnl = round(df_all["PnL_%"].sum(), 2)
+
   print("\n===========================================================")
-  print(" 2025-2026 DIRECT BREAKOUT: RECOVERY MONTHS == FALL VS > FALL")
+  print(" 2025-2026 DIRECT BREAKOUT: COMBINED (EQUAL + GREATER FALL)")
   print("===========================================================")
-  for b_name in ["EQUAL_TO_FALL", "GREATER_THAN_FALL"]:
-    sub_df = df_all[df_all["Duration_Bucket"] == b_name]
-    tot = len(sub_df)
-    w = len(sub_df[sub_df["Result"] == "WIN"])
-    l = len(sub_df[sub_df["Result"] == "LOSS"])
-    wr = round((w / tot) * 100, 2) if tot > 0 else 0.0
-    pnl = round(sub_df["PnL_%"].sum(), 2) if tot > 0 else 0.0
-    print(
-        f" {b_name:<18} | Trades: {tot:<4} | Wins: {w:<4} | Losses:"
-        f" {l:<4} | Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
-    )
+  print(f" Total Trades : {tot}")
+  print(f" Wins         : {w} | Losses: {l}")
+  print(f" Win Rate     : {wr}%")
+  print(f" Total PnL    : {pnl}%")
   print("===========================================================")
 
-  tab_name = "M_SWING_2025_2026_DIRECT_DUR"
+  tab_name = "M_SWING_2025_2026_DIRECT_COMBINED"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -356,7 +358,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "2025-2026 DIRECT BREAKOUT: RECOVERY MONTHS == FALL VS > FALL |"
+        "2025-2026 DIRECT BREAKOUT COMBINED (EQUAL + GREATER FALL) |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
@@ -376,9 +378,9 @@ if all_rows:
         "PnL %",
     ])
     ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"✅ Saved 2025-2026 direct breakout log to '{tab_name}'!")
+    print(f"✅ Saved combined 2025-2026 log to '{tab_name}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ 2025-2026 ke liye koi direct breakout trade nahi mili.")
+  print("⚠️ Koi trade nahi mili.")
     
