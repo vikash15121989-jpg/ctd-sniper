@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER BACKTEST (2025-2026): PULLBACK/RECOVERY MONTHS == FALL VS"
-    " > FALL ==="
+    "=== CTD_SNIPER BACKTEST (2025-2026 DIRECT BREAKOUT): RECOVERY MONTHS =="
+    " FALL VS > FALL ==="
 )
 
 # -------------------------------------------------------------
@@ -193,13 +193,11 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_2025_2026(
+def backtest_direct_2025_2026(
     symbol,
     lookback=3,
     rr_ratio=2.0,
     min_turnover=20_000_000,
-    min_run_pct=3.0,
-    zone_tol_pct=1.5,
     start_year=2025,
     end_year=2026,
 ):
@@ -245,10 +243,6 @@ def backtest_2025_2026(
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
     sw_lvl = sw["level"]
-    run_target_lvl = sw_lvl * (1.0 + min_run_pct / 100.0)
-    dz_high = sw_lvl * (1.0 + zone_tol_pct / 100.0)
-    dz_low = sw_lvl * (1.0 - zone_tol_pct / 100.0)
-
     sub = df_d[df_d.index >= sw["break_month_start"]]
     if len(sub) < 3:
       return rows
@@ -261,8 +255,6 @@ def backtest_2025_2026(
     avg_to = sub["Avg_Turnover_20D"].values
     dates = sub.index
 
-    running_max_high = float(highs[0])
-
     for k in range(1, len(sub)):
       d_open = float(opens[k])
       d_high = float(highs[k])
@@ -272,20 +264,13 @@ def backtest_2025_2026(
       d_avg_to = float(avg_to[k])
       curr_dt = dates[k]
 
-      prior_max = running_max_high
-      running_max_high = max(running_max_high, d_high)
-
-      # Only evaluate entries occurring in 2025-2026
       if not (start_year <= curr_dt.year <= end_year):
         continue
-
       if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
         continue
-      if prior_max < run_target_lvl or d_close >= prior_max:
-        continue
 
-      in_or_near_dz = (d_low <= dz_high) and (d_close >= dz_low)
-      if in_or_near_dz:
+      # Direct breakout entry above swing high
+      if d_close > sw_lvl and d_low <= sw_lvl * 1.02:
         bull_sig = get_bullish_signal(
             float(opens[k - 1]),
             float(highs[k - 1]),
@@ -306,7 +291,7 @@ def backtest_2025_2026(
           res, exit_dt, pnl = simulate_exit(sub, k, d_close, sl_price, tp_price)
           if res is not None:
             rows.append({
-                "Pullback_Bucket": sw["dur_bucket"],
+                "Duration_Bucket": sw["dur_bucket"],
                 "Symbol": sym_clean,
                 "Signal": bull_sig,
                 "Swing_Date": sw["swing_date"].strftime("%Y-%m"),
@@ -329,18 +314,16 @@ def backtest_2025_2026(
 
 
 # -------------------------------------------------------------
-# 2. RUN 2025-2026 BACKTEST & PRINT BUCKET COMPARISON
+# 2. RUN 2025-2026 DIRECT BACKTEST & PRINT BUCKET COMPARISON
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_2025_2026(
+      backtest_direct_2025_2026(
           sym,
           lookback=3,
           rr_ratio=2.0,
           min_turnover=20_000_000,
-          min_run_pct=3.0,
-          zone_tol_pct=1.5,
           start_year=2025,
           end_year=2026,
       )
@@ -349,10 +332,10 @@ for sym in STOCKS:
 if all_rows:
   df_all = pd.DataFrame(all_rows)
   print("\n===========================================================")
-  print(" 2025-2026 BACKTEST: RECOVERY MONTHS == FALL VS > FALL")
+  print(" 2025-2026 DIRECT BREAKOUT: RECOVERY MONTHS == FALL VS > FALL")
   print("===========================================================")
   for b_name in ["EQUAL_TO_FALL", "GREATER_THAN_FALL"]:
-    sub_df = df_all[df_all["Pullback_Bucket"] == b_name]
+    sub_df = df_all[df_all["Duration_Bucket"] == b_name]
     tot = len(sub_df)
     w = len(sub_df[sub_df["Result"] == "WIN"])
     l = len(sub_df[sub_df["Result"] == "LOSS"])
@@ -364,7 +347,7 @@ if all_rows:
     )
   print("===========================================================")
 
-  tab_name = "M_SWING_2025_2026_PULLBACK_DUR"
+  tab_name = "M_SWING_2025_2026_DIRECT_DUR"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -373,11 +356,11 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "2025-2026 BACKTEST: RECOVERY MONTHS == FALL VS > FALL |"
+        "2025-2026 DIRECT BREAKOUT: RECOVERY MONTHS == FALL VS > FALL |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
-        "Pullback Bucket",
+        "Duration Bucket",
         "Symbol",
         "Signal",
         "Swing Date",
@@ -393,9 +376,9 @@ if all_rows:
         "PnL %",
     ])
     ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"✅ Saved 2025-2026 log to '{tab_name}'!")
+    print(f"✅ Saved 2025-2026 direct breakout log to '{tab_name}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ 2025-2026 ke liye koi trade nahi mili.")
+  print("⚠️ 2025-2026 ke liye koi direct breakout trade nahi mili.")
     
