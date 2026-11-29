@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER BACKTEST: TIME-SYMMETRY SWING — DIRECT BREAKOUT VS"
-    " RETEST ==="
+    "=== CTD_SNIPER BACKTEST (2025-2026): PULLBACK/RECOVERY MONTHS == FALL VS"
+    " > FALL ==="
 )
 
 # -------------------------------------------------------------
@@ -155,6 +155,9 @@ def get_first_recent_monthly_swing_time_symmetry(df_m, lookback=3):
 
     recovery_months = break_idx - m
     if recovery_months >= fall_months:
+      dur_bucket = (
+          "EQUAL_TO_FALL" if recovery_months == fall_months else "GREATER_THAN_FALL"
+      )
       return {
           "swing_date": dates[j],
           "level": val,
@@ -162,19 +165,16 @@ def get_first_recent_monthly_swing_time_symmetry(df_m, lookback=3):
           "min_low": min_low_val,
           "fall_months": fall_months,
           "recovery_months": recovery_months,
+          "dur_bucket": dur_bucket,
           "break_month_start": dates[break_idx],
       }
 
   return None
 
 
-def simulate_exit(
-    sub, start_k, entry_price, sl_price, tp_price, sym_clean, mode, sw, signal_name
-):
-  opens = sub["Open"].values
+def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   highs = sub["High"].values
   lows = sub["Low"].values
-  closes = sub["Close"].values
   dates = sub.index
 
   for k in range(start_k + 1, len(sub)):
@@ -184,53 +184,26 @@ def simulate_exit(
 
     if d_low <= sl_price:
       pnl = ((sl_price - entry_price) / entry_price) * 100.0
-      return {
-          "Mode": mode,
-          "Symbol": sym_clean,
-          "Signal": signal_name,
-          "Swing_Date": sw["swing_date"].strftime("%Y-%m"),
-          "Fall_M": sw["fall_months"],
-          "Rec_M": sw["recovery_months"],
-          "Swing_Lvl": round(sw["level"], 2),
-          "Entry_Date": dates[start_k].strftime("%Y-%m-%d"),
-          "Exit_Date": curr_dt.strftime("%Y-%m-%d"),
-          "Entry_Price": round(entry_price, 2),
-          "SL_Price": round(sl_price, 2),
-          "TP_Price": round(tp_price, 2),
-          "Result": "LOSS",
-          "PnL_%": round(pnl, 2),
-      }
+      return "LOSS", curr_dt.strftime("%Y-%m-%d"), round(pnl, 2)
 
     if d_high >= tp_price:
       pnl = ((tp_price - entry_price) / entry_price) * 100.0
-      return {
-          "Mode": mode,
-          "Symbol": sym_clean,
-          "Signal": signal_name,
-          "Swing_Date": sw["swing_date"].strftime("%Y-%m"),
-          "Fall_M": sw["fall_months"],
-          "Rec_M": sw["recovery_months"],
-          "Swing_Lvl": round(sw["level"], 2),
-          "Entry_Date": dates[start_k].strftime("%Y-%m-%d"),
-          "Exit_Date": curr_dt.strftime("%Y-%m-%d"),
-          "Entry_Price": round(entry_price, 2),
-          "SL_Price": round(sl_price, 2),
-          "TP_Price": round(tp_price, 2),
-          "Result": "WIN",
-          "PnL_%": round(pnl, 2),
-      }
-  return None
+      return "WIN", curr_dt.strftime("%Y-%m-%d"), round(pnl, 2)
+
+  return None, None, None
 
 
-def backtest_both_modes(
+def backtest_2025_2026(
     symbol,
     lookback=3,
     rr_ratio=2.0,
     min_turnover=20_000_000,
     min_run_pct=3.0,
     zone_tol_pct=1.5,
+    start_year=2025,
+    end_year=2026,
 ):
-  results = []
+  rows = []
   try:
     sym_clean = clean_symbol(symbol)
     ticker = f"{sym_clean}.NS"
@@ -252,7 +225,7 @@ def backtest_both_modes(
     )
 
     if df_m is None or df_d is None or df_m.empty or df_d.empty:
-      return results
+      return rows
     if isinstance(df_m.columns, pd.MultiIndex):
       df_m.columns = df_m.columns.get_level_values(0)
     if isinstance(df_d.columns, pd.MultiIndex):
@@ -261,11 +234,11 @@ def backtest_both_modes(
     df_m.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
     if len(df_d) < 205 or len(df_m) < (lookback * 2 + 3):
-      return results
+      return rows
 
     sw = get_first_recent_monthly_swing_time_symmetry(df_m, lookback=lookback)
     if sw is None:
-      return results
+      return rows
 
     df_d["EMA200"] = df_d["Close"].ewm(span=200, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
@@ -278,7 +251,7 @@ def backtest_both_modes(
 
     sub = df_d[df_d.index >= sw["break_month_start"]]
     if len(sub) < 3:
-      return results
+      return rows
 
     opens = sub["Open"].values
     highs = sub["High"].values
@@ -286,53 +259,10 @@ def backtest_both_modes(
     closes = sub["Close"].values
     ema200 = sub["EMA200"].values
     avg_to = sub["Avg_Turnover_20D"].values
+    dates = sub.index
 
-    # --- MODE 1: DIRECT SWING HIGH BREAKOUT ---
-    for k in range(1, len(sub)):
-      d_open = float(opens[k])
-      d_high = float(highs[k])
-      d_low = float(lows[k])
-      d_close = float(closes[k])
-      d_ema200 = float(ema200[k])
-      d_avg_to = float(avg_to[k])
-
-      if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
-        continue
-
-      # Direct breakout above swing high with bullish candle
-      if d_close > sw_lvl and d_low <= sw_lvl * 1.02:
-        bull_sig = get_bullish_signal(
-            float(opens[k - 1]),
-            float(highs[k - 1]),
-            float(lows[k - 1]),
-            float(closes[k - 1]),
-            d_open,
-            d_high,
-            d_low,
-            d_close,
-        )
-        if bull_sig:
-          sl_price = min(d_low, sw_lvl) * 0.99
-          risk_pts = d_close - sl_price
-          if risk_pts > 0:
-            tp_price = d_close + (rr_ratio * risk_pts)
-            tr = simulate_exit(
-                sub,
-                k,
-                d_close,
-                sl_price,
-                tp_price,
-                sym_clean,
-                "DIRECT_BREAKOUT",
-                sw,
-                bull_sig,
-            )
-            if tr:
-              results.append(tr)
-            break
-
-    # --- MODE 2: RETEST OF SWING ZONE AFTER RUN-UP ---
     running_max_high = float(highs[0])
+
     for k in range(1, len(sub)):
       d_open = float(opens[k])
       d_high = float(highs[k])
@@ -340,9 +270,14 @@ def backtest_both_modes(
       d_close = float(closes[k])
       d_ema200 = float(ema200[k])
       d_avg_to = float(avg_to[k])
+      curr_dt = dates[k]
 
       prior_max = running_max_high
       running_max_high = max(running_max_high, d_high)
+
+      # Only evaluate entries occurring in 2025-2026
+      if not (start_year <= curr_dt.year <= end_year):
+        continue
 
       if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
         continue
@@ -364,72 +299,85 @@ def backtest_both_modes(
         if bull_sig:
           sl_price = min(d_low, sw_lvl) * 0.99
           risk_pts = d_close - sl_price
-          if risk_pts > 0:
-            tp_price = d_close + (rr_ratio * risk_pts)
-            tr = simulate_exit(
-                sub,
-                k,
-                d_close,
-                sl_price,
-                tp_price,
-                sym_clean,
-                "RETEST_SWING_DZ",
-                sw,
-                bull_sig,
-            )
-            if tr:
-              results.append(tr)
+          if risk_pts <= 0:
+            continue
+
+          tp_price = d_close + (rr_ratio * risk_pts)
+          res, exit_dt, pnl = simulate_exit(sub, k, d_close, sl_price, tp_price)
+          if res is not None:
+            rows.append({
+                "Pullback_Bucket": sw["dur_bucket"],
+                "Symbol": sym_clean,
+                "Signal": bull_sig,
+                "Swing_Date": sw["swing_date"].strftime("%Y-%m"),
+                "Fall_M": sw["fall_months"],
+                "Rec_M": sw["recovery_months"],
+                "Swing_Lvl": round(sw_lvl, 2),
+                "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
+                "Exit_Date": exit_dt,
+                "Entry_Price": round(d_close, 2),
+                "SL_Price": round(sl_price, 2),
+                "TP_Price": round(tp_price, 2),
+                "Result": res,
+                "PnL_%": pnl,
+            })
             break
 
-    return results
+    return rows
   except Exception:
     return []
 
 
 # -------------------------------------------------------------
-# 2. RUN BOTH MODES, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN 2025-2026 BACKTEST & PRINT BUCKET COMPARISON
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_both_modes(
+      backtest_2025_2026(
           sym,
           lookback=3,
           rr_ratio=2.0,
           min_turnover=20_000_000,
           min_run_pct=3.0,
           zone_tol_pct=1.5,
+          start_year=2025,
+          end_year=2026,
       )
   )
 
 if all_rows:
   df_all = pd.DataFrame(all_rows)
-  for m_name in ["DIRECT_BREAKOUT", "RETEST_SWING_DZ"]:
-    sub_df = df_all[df_all["Mode"] == m_name]
+  print("\n===========================================================")
+  print(" 2025-2026 BACKTEST: RECOVERY MONTHS == FALL VS > FALL")
+  print("===========================================================")
+  for b_name in ["EQUAL_TO_FALL", "GREATER_THAN_FALL"]:
+    sub_df = df_all[df_all["Pullback_Bucket"] == b_name]
     tot = len(sub_df)
     w = len(sub_df[sub_df["Result"] == "WIN"])
     l = len(sub_df[sub_df["Result"] == "LOSS"])
     wr = round((w / tot) * 100, 2) if tot > 0 else 0.0
     pnl = round(sub_df["PnL_%"].sum(), 2) if tot > 0 else 0.0
     print(
-        f"[{m_name}] Trades: {tot} | Wins: {w} | Losses: {l} | Win Rate:"
-        f" {wr}% | PnL: {pnl}%"
+        f" {b_name:<18} | Trades: {tot:<4} | Wins: {w:<4} | Losses:"
+        f" {l:<4} | Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
     )
+  print("===========================================================")
 
-  tab_name = "M_SWING_SYM_DIRECT_VS_RETEST"
+  tab_name = "M_SWING_2025_2026_PULLBACK_DUR"
   try:
     ws = (
         sh.worksheet(tab_name)
         if tab_name in [x.title for x in sh.worksheets()]
-        else sh.add_worksheet(tab_name, 4000, 16)
+        else sh.add_worksheet(tab_name, 3000, 16)
     )
     ws.clear()
     ws.append_row([
-        "BACKTEST COMPARISON: DIRECT BREAKOUT VS RETEST (TIME SYMMETRY) |"
+        "2025-2026 BACKTEST: RECOVERY MONTHS == FALL VS > FALL |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
-        "Mode",
+        "Pullback Bucket",
         "Symbol",
         "Signal",
         "Swing Date",
@@ -445,9 +393,9 @@ if all_rows:
         "PnL %",
     ])
     ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"✅ Saved comparison log to '{tab_name}'!")
+    print(f"✅ Saved 2025-2026 log to '{tab_name}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Koi trade nahi mili.")
-      
+  print("⚠️ 2025-2026 ke liye koi trade nahi mili.")
+    
