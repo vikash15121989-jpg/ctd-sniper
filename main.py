@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER BACKTEST (2025-2026 DIRECT BREAKOUT): COMBINED"
-    " EQUAL + GREATER THAN FALL ==="
+    "=== CTD_SNIPER BACKTEST: RIGHT-TO-LEFT SWING + TIME SYMMETRY"
+    " (rec >= fall) ==="
 )
 
 # -------------------------------------------------------------
@@ -110,13 +110,12 @@ def get_bullish_signal(
   return ""
 
 
-def get_first_recent_monthly_swing_combined_symmetry(df_m, lookback=3):
+def get_rtl_swing_with_time_symmetry(df_m, lookback=3):
   """
-    1. Right-to-left scan for first monthly swing high (`j`) with `lookback` bars on both sides.
-    2. Finds minimum monthly low (`m`) after `j`.
-    3. `fall_months = m - j`.
-    4. Finds first monthly breakout (`break_idx > m`) with `recovery_months = break_idx - m >= fall_months`
-       (includes both EQUAL_TO_FALL and GREATER_THAN_FALL).
+    1. Scans right-to-left for the first monthly swing high (`j`) with `lookback` bars on both sides.
+    2. Finds lowest monthly low (`m`) after `j` -> `fall_months = m - j`.
+    3. Finds first monthly breakout (`break_idx > m`) -> `recovery_months = break_idx - m`.
+    4. Keeps setup only when `recovery_months >= fall_months`.
     """
   highs = df_m["High"].values
   lows = df_m["Low"].values
@@ -194,13 +193,13 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_direct_combined_2025_2026(
+def backtest_rtl_symmetry(
     symbol,
     lookback=3,
     rr_ratio=2.0,
     min_turnover=20_000_000,
-    start_year=2025,
-    end_year=2026,
+    min_run_pct=3.0,
+    zone_tol_pct=1.5,
 ):
   rows = []
   try:
@@ -235,9 +234,7 @@ def backtest_direct_combined_2025_2026(
     if len(df_d) < 205 or len(df_m) < (lookback * 2 + 3):
       return rows
 
-    sw = get_first_recent_monthly_swing_combined_symmetry(
-        df_m, lookback=lookback
-    )
+    sw = get_rtl_swing_with_time_symmetry(df_m, lookback=lookback)
     if sw is None:
       return rows
 
@@ -246,6 +243,10 @@ def backtest_direct_combined_2025_2026(
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
     sw_lvl = sw["level"]
+    run_target_lvl = sw_lvl * (1.0 + min_run_pct / 100.0)
+    dz_high = sw_lvl * (1.0 + zone_tol_pct / 100.0)
+    dz_low = sw_lvl * (1.0 - zone_tol_pct / 100.0)
+
     sub = df_d[df_d.index >= sw["break_month_start"]]
     if len(sub) < 3:
       return rows
@@ -258,6 +259,8 @@ def backtest_direct_combined_2025_2026(
     avg_to = sub["Avg_Turnover_20D"].values
     dates = sub.index
 
+    running_max_high = float(highs[0])
+
     for k in range(1, len(sub)):
       d_open = float(opens[k])
       d_high = float(highs[k])
@@ -267,13 +270,16 @@ def backtest_direct_combined_2025_2026(
       d_avg_to = float(avg_to[k])
       curr_dt = dates[k]
 
-      if not (start_year <= curr_dt.year <= end_year):
-        continue
+      prior_max = running_max_high
+      running_max_high = max(running_max_high, d_high)
+
       if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
         continue
+      if prior_max < run_target_lvl or d_close >= prior_max:
+        continue
 
-      # Direct breakout entry above swing high
-      if d_close > sw_lvl and d_low <= sw_lvl * 1.02:
+      in_or_near_dz = (d_low <= dz_high) and (d_close >= dz_low)
+      if in_or_near_dz:
         bull_sig = get_bullish_signal(
             float(opens[k - 1]),
             float(highs[k - 1]),
@@ -317,18 +323,18 @@ def backtest_direct_combined_2025_2026(
 
 
 # -------------------------------------------------------------
-# 2. RUN COMBINED BACKTEST & SAVE TO GOOGLE SHEET
+# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_direct_combined_2025_2026(
+      backtest_rtl_symmetry(
           sym,
           lookback=3,
           rr_ratio=2.0,
           min_turnover=20_000_000,
-          start_year=2025,
-          end_year=2026,
+          min_run_pct=3.0,
+          zone_tol_pct=1.5,
       )
   )
 
@@ -341,24 +347,35 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" 2025-2026 DIRECT BREAKOUT: COMBINED (EQUAL + GREATER FALL)")
+  print(" RIGHT-TO-LEFT SWING + TIME SYMMETRY BACKTEST SUMMARY")
   print("===========================================================")
-  print(f" Total Trades : {tot}")
-  print(f" Wins         : {w} | Losses: {l}")
-  print(f" Win Rate     : {wr}%")
-  print(f" Total PnL    : {pnl}%")
+  print(
+      f" OVERALL          | Trades: {tot:<4} | Wins: {w:<4} | Losses:"
+      f" {l:<4} | Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
+  )
+  for b_name in ["EQUAL_TO_FALL", "GREATER_THAN_FALL"]:
+    sub_df = df_all[df_all["Duration_Bucket"] == b_name]
+    b_tot = len(sub_df)
+    b_w = len(sub_df[sub_df["Result"] == "WIN"])
+    b_l = len(sub_df[sub_df["Result"] == "LOSS"])
+    b_wr = round((b_w / b_tot) * 100, 2) if b_tot > 0 else 0.0
+    b_pnl = round(sub_df["PnL_%"].sum(), 2) if b_tot > 0 else 0.0
+    print(
+        f" {b_name:<16} | Trades: {b_tot:<4} | Wins: {b_w:<4} | Losses:"
+        f" {b_l:<4} | Win Rate: {b_wr:>6}% | PnL: {b_pnl:>8}%"
+    )
   print("===========================================================")
 
-  tab_name = "M_SWING_2025_2026_DIRECT_COMBINED"
+  tab_name = "M_SWING_RTL_SYMMETRY_BACKTEST"
   try:
     ws = (
         sh.worksheet(tab_name)
         if tab_name in [x.title for x in sh.worksheets()]
-        else sh.add_worksheet(tab_name, 3000, 16)
+        else sh.add_worksheet(tab_name, 4000, 16)
     )
     ws.clear()
     ws.append_row([
-        "2025-2026 DIRECT BREAKOUT COMBINED (EQUAL + GREATER FALL) |"
+        "RIGHT-TO-LEFT SWING + TIME SYMMETRY BACKTEST |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
@@ -378,9 +395,9 @@ if all_rows:
         "PnL %",
     ])
     ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"✅ Saved combined 2025-2026 log to '{tab_name}'!")
+    print(f"✅ Saved backtest log to '{tab_name}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
-    
+        
