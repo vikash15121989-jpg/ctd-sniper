@@ -8,10 +8,11 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-print(
-    "=== CTD_SNIPER BACKTEST: MONTHLY ATH + DAILY CLOSE > ATH +"
-    " BULLISH CANDLE ==="
+REQUIRE_BULLISH_CANDLE = (
+    True  # Set False if you want any daily close > monthly ATH
 )
+
+print("=== CTD_SNIPER BACKTEST: ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT ===")
 
 # -------------------------------------------------------------
 # 1. GOOGLE SHEETS CONNECTION & STOCK-ONLY WATCHLIST LOAD
@@ -74,7 +75,6 @@ except Exception as e:
 def get_bullish_signal(
     prev_o, prev_h, prev_l, prev_c, curr_o, curr_h, curr_l, curr_c
 ):
-  """Returns bullish candle signal."""
   total_range = curr_h - curr_l
   if total_range <= 1e-9 or curr_c <= 0:
     return ""
@@ -110,22 +110,6 @@ def get_bullish_signal(
   return ""
 
 
-def get_completed_monthly_ath(df_m):
-  """Finds highest monthly high (ATH) from completed monthly bars."""
-  if len(df_m) < 3:
-    return None
-
-  completed_m = df_m.iloc[:-1]
-  highs = completed_m["High"].values
-  dates = completed_m.index
-
-  ath_idx = int(np.argmax(highs))
-  return {
-      "ath_date": dates[ath_idx],
-      "ath_level": float(highs[ath_idx]),
-  }
-
-
 def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   highs = sub["High"].values
   lows = sub["Low"].values
@@ -147,10 +131,25 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_ath_daily_close_bullish(
+def get_confirmed_monthly_ath_before_date(df_m_completed, target_dt):
+  """
+    Returns the highest monthly high strictly before `target_dt`
+    and the start date of that ATH month.
+    """
+  past_m = df_m_completed[df_m_completed.index < target_dt]
+  if past_m.empty:
+    return None, None
+
+  highs = past_m["High"].values
+  idx = int(np.argmax(highs))
+  return float(highs[idx]), past_m.index[idx]
+
+
+def backtest_rolling_monthly_ath_breakout(
     symbol,
     rr_ratio=2.0,
     min_turnover=20_000_000,
+    require_bullish=True,
 ):
   rows = []
   try:
@@ -185,65 +184,61 @@ def backtest_ath_daily_close_bullish(
     if len(df_d) < 25 or len(df_m) < 4:
       return rows
 
-    ath_info = get_completed_monthly_ath(df_m)
-    if ath_info is None:
+    # Exclude currently incomplete forming month
+    df_m_completed = df_m.iloc[:-1].copy()
+    if len(df_m_completed) < 2:
       return rows
-
-    ath_lvl = ath_info["ath_level"]
-    ath_month_start = ath_info["ath_date"]
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
-    sub = df_d[df_d.index > ath_month_start]
-    if len(sub) < 2:
-      return rows
+    opens = df_d["Open"].values
+    highs = df_d["High"].values
+    lows = df_d["Low"].values
+    closes = df_d["Close"].values
+    avg_to = df_d["Avg_Turnover_20D"].values
+    dates = df_d.index
 
-    opens = sub["Open"].values
-    highs = sub["High"].values
-    lows = sub["Low"].values
-    closes = sub["Close"].values
-    avg_to = sub["Avg_Turnover_20D"].values
-    dates = sub.index
+    last_triggered_ath_lvl = None
 
-    for k in range(0, len(sub)):
+    for k in range(1, len(df_d)):
+      curr_dt = dates[k]
+      ath_lvl, ath_month_dt = get_confirmed_monthly_ath_before_date(
+          df_m_completed, curr_dt
+      )
+      if ath_lvl is None or ath_month_dt is None:
+        continue
+
+      # Trigger only once per ATH level so we capture fresh breakouts as new ATHs form
+      if (
+          last_triggered_ath_lvl is not None
+          and abs(ath_lvl - last_triggered_ath_lvl) <= 1e-6
+      ):
+        continue
+
       d_open = float(opens[k])
       d_high = float(highs[k])
       d_low = float(lows[k])
       d_close = float(closes[k])
       d_avg_to = float(avg_to[k])
-      curr_dt = dates[k]
 
       if np.isnan(d_avg_to) or d_avg_to < min_turnover:
         continue
 
-      # Daily close must break above Monthly ATH
       if d_close <= ath_lvl:
         continue
 
-      if k == 0:
-        prev_slice = df_d[df_d.index < sub.index[0]]
-        if prev_slice.empty:
-          continue
-        prev_row = prev_slice.iloc[-1]
-        prev_o, prev_h, prev_l, prev_c = (
-            float(prev_row["Open"]),
-            float(prev_row["High"]),
-            float(prev_row["Low"]),
-            float(prev_row["Close"]),
-        )
-      else:
-        prev_o, prev_h, prev_l, prev_c = (
-            float(opens[k - 1]),
-            float(highs[k - 1]),
-            float(lows[k - 1]),
-            float(closes[k - 1]),
-        )
-
       bull_sig = get_bullish_signal(
-          prev_o, prev_h, prev_l, prev_c, d_open, d_high, d_low, d_close
+          float(opens[k - 1]),
+          float(highs[k - 1]),
+          float(lows[k - 1]),
+          float(closes[k - 1]),
+          d_open,
+          d_high,
+          d_low,
+          d_close,
       )
-      if not bull_sig:
+      if require_bullish and not bull_sig:
         continue
 
       entry_price = round(d_close, 2)
@@ -253,12 +248,13 @@ def backtest_ath_daily_close_bullish(
         continue
 
       tp_price = round(entry_price + (rr_ratio * risk_pts), 2)
-      res, exit_dt, pnl = simulate_exit(sub, k, entry_price, sl_price, tp_price)
+      res, exit_dt, pnl = simulate_exit(df_d, k, entry_price, sl_price, tp_price)
       if res is not None:
+        last_triggered_ath_lvl = ath_lvl
         rows.append({
             "Symbol": sym_clean,
-            "Signal": bull_sig,
-            "ATH_Month": ath_month_start.strftime("%Y-%m"),
+            "Signal": bull_sig if bull_sig else "CLOSE_ABOVE_ATH",
+            "ATH_Month": ath_month_dt.strftime("%Y-%m"),
             "Monthly_ATH": round(ath_lvl, 2),
             "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
             "Exit_Date": exit_dt,
@@ -268,7 +264,6 @@ def backtest_ath_daily_close_bullish(
             "Result": res,
             "PnL_%": pnl,
         })
-        break
 
     return rows
   except Exception:
@@ -281,10 +276,11 @@ def backtest_ath_daily_close_bullish(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ath_daily_close_bullish(
+      backtest_rolling_monthly_ath_breakout(
           sym,
           rr_ratio=2.0,
           min_turnover=20_000_000,
+          require_bullish=REQUIRE_BULLISH_CANDLE,
       )
   )
 
@@ -297,7 +293,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" MONTHLY ATH + DAILY CLOSE > ATH + BULLISH CANDLE BACKTEST")
+  print(" ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT BACKTEST")
   print("===========================================================")
   print(
       f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
@@ -305,16 +301,16 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "ATH_DAILY_CLOSE_BULLISH_BT"
+  tab_name = "ROLLING_ATH_BREAKOUT_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
         if tab_name in [x.title for x in sh.worksheets()]
-        else sh.add_worksheet(tab_name, 4000, 14)
+        else sh.add_worksheet(tab_name, 5000, 14)
     )
     ws.clear()
     ws.append_row([
-        "MONTHLY ATH + DAILY CLOSE > ATH + BULLISH CANDLE |"
+        "ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
@@ -336,4 +332,3 @@ if all_rows:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
-    
