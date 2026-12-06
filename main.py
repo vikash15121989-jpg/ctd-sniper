@@ -8,11 +8,15 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-REQUIRE_BULLISH_CANDLE = (
-    True  # Set False if you want any daily close > monthly ATH
-)
+MIN_ATH_AGE_MONTHS = 6
+MIN_VOL_RATIO = 1.5
+MIN_TURNOVER = 20_000_000
+RR_RATIO = 2.0
 
-print("=== CTD_SNIPER BACKTEST: ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT ===")
+print(
+    "=== CTD_SNIPER BACKTEST: ROLLING ATH (6M+ BASE) + DAILY CLOSE +"
+    " 1.5X VOL ==="
+)
 
 # -------------------------------------------------------------
 # 1. GOOGLE SHEETS CONNECTION & STOCK-ONLY WATCHLIST LOAD
@@ -132,10 +136,6 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
 
 
 def get_confirmed_monthly_ath_before_date(df_m_completed, target_dt):
-  """
-    Returns the highest monthly high strictly before `target_dt`
-    and the start date of that ATH month.
-    """
   past_m = df_m_completed[df_m_completed.index < target_dt]
   if past_m.empty:
     return None, None
@@ -145,11 +145,18 @@ def get_confirmed_monthly_ath_before_date(df_m_completed, target_dt):
   return float(highs[idx]), past_m.index[idx]
 
 
-def backtest_rolling_monthly_ath_breakout(
+def months_between(earlier_dt, later_dt):
+  return (later_dt.year - earlier_dt.year) * 12 + (
+      later_dt.month - earlier_dt.month
+  )
+
+
+def backtest_ath_filtered_breakout(
     symbol,
-    rr_ratio=2.0,
-    min_turnover=20_000_000,
-    require_bullish=True,
+    min_age_months=MIN_ATH_AGE_MONTHS,
+    min_vol_ratio=MIN_VOL_RATIO,
+    rr_ratio=RR_RATIO,
+    min_turnover=MIN_TURNOVER,
 ):
   rows = []
   try:
@@ -184,19 +191,21 @@ def backtest_rolling_monthly_ath_breakout(
     if len(df_d) < 25 or len(df_m) < 4:
       return rows
 
-    # Exclude currently incomplete forming month
     df_m_completed = df_m.iloc[:-1].copy()
     if len(df_m_completed) < 2:
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
+    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=20).mean()
 
     opens = df_d["Open"].values
     highs = df_d["High"].values
     lows = df_d["Low"].values
     closes = df_d["Close"].values
+    vols = df_d["Volume"].values
     avg_to = df_d["Avg_Turnover_20D"].values
+    avg_vol = df_d["Avg_Vol_20D"].values
     dates = df_d.index
 
     last_triggered_ath_lvl = None
@@ -209,22 +218,29 @@ def backtest_rolling_monthly_ath_breakout(
       if ath_lvl is None or ath_month_dt is None:
         continue
 
-      # Trigger only once per ATH level so we capture fresh breakouts as new ATHs form
+      # Lock ATH level once triggered so repeated minor re-crosses don't fire
       if (
           last_triggered_ath_lvl is not None
           and abs(ath_lvl - last_triggered_ath_lvl) <= 1e-6
       ):
         continue
 
+      age_m = months_between(ath_month_dt, curr_dt)
+      if age_m < min_age_months:
+        continue
+
       d_open = float(opens[k])
       d_high = float(highs[k])
       d_low = float(lows[k])
       d_close = float(closes[k])
+      d_vol = float(vols[k])
       d_avg_to = float(avg_to[k])
+      d_avg_vol = float(avg_vol[k])
 
       if np.isnan(d_avg_to) or d_avg_to < min_turnover:
         continue
-
+      if np.isnan(d_avg_vol) or d_avg_vol <= 0 or d_vol < (min_vol_ratio * d_avg_vol):
+        continue
       if d_close <= ath_lvl:
         continue
 
@@ -238,7 +254,7 @@ def backtest_rolling_monthly_ath_breakout(
           d_low,
           d_close,
       )
-      if require_bullish and not bull_sig:
+      if not bull_sig:
         continue
 
       entry_price = round(d_close, 2)
@@ -251,11 +267,14 @@ def backtest_rolling_monthly_ath_breakout(
       res, exit_dt, pnl = simulate_exit(df_d, k, entry_price, sl_price, tp_price)
       if res is not None:
         last_triggered_ath_lvl = ath_lvl
+        vol_mult = round(d_vol / d_avg_vol, 2)
         rows.append({
             "Symbol": sym_clean,
-            "Signal": bull_sig if bull_sig else "CLOSE_ABOVE_ATH",
+            "Signal": bull_sig,
             "ATH_Month": ath_month_dt.strftime("%Y-%m"),
+            "ATH_Age_M": age_m,
             "Monthly_ATH": round(ath_lvl, 2),
+            "Vol_Mult": vol_mult,
             "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
             "Exit_Date": exit_dt,
             "Entry_Price": entry_price,
@@ -276,11 +295,12 @@ def backtest_rolling_monthly_ath_breakout(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_rolling_monthly_ath_breakout(
+      backtest_ath_filtered_breakout(
           sym,
-          rr_ratio=2.0,
-          min_turnover=20_000_000,
-          require_bullish=REQUIRE_BULLISH_CANDLE,
+          min_age_months=MIN_ATH_AGE_MONTHS,
+          min_vol_ratio=MIN_VOL_RATIO,
+          rr_ratio=RR_RATIO,
+          min_turnover=MIN_TURNOVER,
       )
   )
 
@@ -293,7 +313,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT BACKTEST")
+  print(" ROLLING ATH (6M+ BASE) + DAILY CLOSE + 1.5X VOL BACKTEST")
   print("===========================================================")
   print(
       f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
@@ -301,23 +321,25 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "ROLLING_ATH_BREAKOUT_BT"
+  tab_name = "ATH_6M_BASE_15X_VOL_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
         if tab_name in [x.title for x in sh.worksheets()]
-        else sh.add_worksheet(tab_name, 5000, 14)
+        else sh.add_worksheet(tab_name, 4000, 15)
     )
     ws.clear()
     ws.append_row([
-        "ROLLING MONTHLY ATH + DAILY CLOSE BREAKOUT |"
+        "ROLLING ATH (6M+ BASE) + DAILY CLOSE + 1.5X VOL |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
         "Symbol",
         "Signal",
         "ATH Month",
+        "ATH Age (M)",
         "Monthly ATH",
+        "Vol Mult",
         "Entry Date",
         "Exit Date",
         "Entry Price",
@@ -332,3 +354,4 @@ if all_rows:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
+    
