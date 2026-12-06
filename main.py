@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER READY FOR TOMORROW: SWING CROSSED, PULLBACK &"
-    " TRADINGVIEW LINKS ==="
+    "=== CTD_SNIPER BACKTEST: ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY"
+    " PULLBACK ==="
 )
 
 # -------------------------------------------------------------
@@ -55,12 +55,6 @@ def is_equity_stock(symbol: str) -> bool:
   return True
 
 
-def tradingview_formula(symbol: str) -> str:
-  c = clean_symbol(symbol)
-  url = f"https://www.tradingview.com/chart/?symbol=NSE:{c}"
-  return f'=HYPERLINK("{url}", "TV: {c}")'
-
-
 try:
   gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
   sh = gc.open("CTD_Sniper")
@@ -80,7 +74,7 @@ except Exception as e:
 def get_bullish_signal(
     prev_o, prev_h, prev_l, prev_c, curr_o, curr_h, curr_l, curr_c
 ):
-  """Returns bullish reversal candle signal on pullback."""
+  """Returns bullish reversal candle signal."""
   total_range = curr_h - curr_l
   if total_range <= 1e-9 or curr_c <= 0:
     return ""
@@ -90,7 +84,6 @@ def get_bullish_signal(
   upper_wick = curr_h - max(curr_o, curr_c)
   is_green = curr_c > curr_o
 
-  # 1. Bullish Engulfing
   if (
       prev_c < prev_o
       and is_green
@@ -99,7 +92,6 @@ def get_bullish_signal(
   ):
     return "BULLISH_ENGULFING"
 
-  # 2. Hammer / Strong Lower Wick
   if (
       curr_c >= curr_o
       and (body / curr_c) >= 0.003
@@ -108,7 +100,6 @@ def get_bullish_signal(
   ):
     return "HAMMER"
 
-  # 3. Bullish Green Candle
   if (
       is_green
       and (body / total_range) >= 0.45
@@ -119,17 +110,18 @@ def get_bullish_signal(
   return ""
 
 
-def get_first_recent_monthly_swing(df_m, lookback=3):
+def get_ath_monthly_swing_breakout(df_m, lookback=3):
   """
-    Scans from right (most recent completed monthly candle) to left (older candles)
-    and returns the VERY FIRST monthly swing high found using `lookback` bars on both sides.
+    1. Scans monthly bars (excluding currently forming last bar) right-to-left.
+    2. Finds swing high `j` greater than `lookback` bars before and `lookback` bars after.
+    3. Verifies `j` is an All-Time High up to index `j`.
+    4. Finds first subsequent month (`k > j`) that crosses above `val`.
     """
   highs = df_m["High"].values
   closes = df_m["Close"].values
   dates = df_m.index
   n = len(df_m)
 
-  # Exclude the currently forming last bar (n - 1)
   start_idx = n - 2 - lookback
   if start_idx < lookback:
     return None
@@ -140,46 +132,68 @@ def get_first_recent_monthly_swing(df_m, lookback=3):
     right_ok = all(
         val > float(highs[k]) for k in range(j + 1, j + lookback + 1)
     )
-    if left_ok and right_ok:
-      break_dt = None
-      for k in range(j + 1, n):
-        if float(closes[k]) > val:
-          break_dt = dates[k]
-          break
-      return {
-          "swing_date": dates[j],
-          "level": val,
-          "crossed_monthly": break_dt is not None,
-          "break_month_start": break_dt,
-      }
+    if not (left_ok and right_ok):
+      continue
+
+    # Check All-Time High up to bar j
+    ath_so_far = max(float(highs[k]) for k in range(0, j + 1))
+    if val < ath_so_far:
+      continue
+
+    # Find first bar after j that crosses the ATH swing high
+    break_idx = None
+    for k in range(j + 1, n):
+      if float(highs[k]) > val or float(closes[k]) > val:
+        break_idx = k
+        break
+
+    if break_idx is None:
+      continue
+
+    return {
+        "swing_date": dates[j],
+        "level": val,
+        "break_date": dates[break_idx],
+    }
 
   return None
 
 
-def scan_tomorrow_setups(
+def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
+  highs = sub["High"].values
+  lows = sub["Low"].values
+  dates = sub.index
+
+  for k in range(start_k + 1, len(sub)):
+    d_low = float(lows[k])
+    d_high = float(highs[k])
+    curr_dt = dates[k]
+
+    if d_low <= sl_price:
+      pnl = ((sl_price - entry_price) / entry_price) * 100.0
+      return "LOSS", curr_dt.strftime("%Y-%m-%d"), round(pnl, 2)
+
+    if d_high >= tp_price:
+      pnl = ((tp_price - entry_price) / entry_price) * 100.0
+      return "WIN", curr_dt.strftime("%Y-%m-%d"), round(pnl, 2)
+
+  return None, None, None
+
+
+def backtest_ath_swing_daily_pullback(
     symbol,
     lookback=3,
     rr_ratio=2.0,
     min_turnover=20_000_000,
-    min_run_pct=3.0,
-    zone_tol_pct=1.0,
-    require_bullish_candle=True,
+    zone_tol_pct=1.5,
 ):
-  """
-    Returns (crossed_row, pullback_row, ready_row) for tomorrow's sheet.
-    - crossed_row  : All liquid stocks above 200 EMA that crossed recent monthly swing high.
-    - pullback_row & ready_row : Only stocks with >= min_run_pct rally + pullback into Swing_DZ (+- zone_tol_pct).
-    """
-  crossed_row = None
-  pullback_row = None
-  ready_row = None
-
+  rows = []
   try:
     sym_clean = clean_symbol(symbol)
     ticker = f"{sym_clean}.NS"
     df_m = yf.download(
         ticker,
-        start="2018-01-01",
+        start="2015-01-01",
         interval="1mo",
         auto_adjust=False,
         progress=False,
@@ -187,7 +201,7 @@ def scan_tomorrow_setups(
     )
     df_d = yf.download(
         ticker,
-        start="2018-01-01",
+        start="2015-01-01",
         interval="1d",
         auto_adjust=False,
         progress=False,
@@ -195,7 +209,7 @@ def scan_tomorrow_setups(
     )
 
     if df_m is None or df_d is None or df_m.empty or df_d.empty:
-      return None, None, None
+      return rows
     if isinstance(df_m.columns, pd.MultiIndex):
       df_m.columns = df_m.columns.get_level_values(0)
     if isinstance(df_d.columns, pd.MultiIndex):
@@ -204,11 +218,11 @@ def scan_tomorrow_setups(
     df_m.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
     if len(df_d) < 205 or len(df_m) < (lookback * 2 + 2):
-      return None, None, None
+      return rows
 
-    sw = get_first_recent_monthly_swing(df_m, lookback=lookback)
+    sw = get_ath_monthly_swing_breakout(df_m, lookback=lookback)
     if sw is None:
-      return None, None, None
+      return rows
 
     df_d["EMA200"] = df_d["Close"].ewm(span=200, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
@@ -218,212 +232,148 @@ def scan_tomorrow_setups(
     dz_high = sw_lvl * (1.0 + zone_tol_pct / 100.0)
     dz_low = sw_lvl * (1.0 - zone_tol_pct / 100.0)
 
-    last_d = df_d.iloc[-1]
-    prev_d = df_d.iloc[-2]
-    d_close = float(last_d["Close"])
-    d_high = float(last_d["High"])
-    d_low = float(last_d["Low"])
-    d_open = float(last_d["Open"])
-    d_ema200 = float(last_d["EMA200"])
-    d_avg_to = float(last_d["Avg_Turnover_20D"])
+    sub = df_d[df_d.index >= sw["break_date"]]
+    if len(sub) < 3:
+      return rows
 
-    if np.isnan(d_avg_to) or d_avg_to < min_turnover:
-      return None, None, None
-    if d_close <= d_ema200:
-      return None, None, None
+    opens = sub["Open"].values
+    highs = sub["High"].values
+    lows = sub["Low"].values
+    closes = sub["Close"].values
+    ema200 = sub["EMA200"].values
+    avg_to = sub["Avg_Turnover_20D"].values
+    dates = sub.index
 
-    post_swing_d = df_d[df_d.index > sw["swing_date"]]
-    if post_swing_d.empty:
-      return None, None, None
+    seen_above_zone = False
+    running_max_high = float(highs[0])
 
-    max_post_high = float(post_swing_d["High"].max())
-    max_post_close = float(post_swing_d["Close"].max())
-    is_crossed = sw["crossed_monthly"] or (max_post_close > sw_lvl)
+    for k in range(1, len(sub)):
+      d_open = float(opens[k])
+      d_high = float(highs[k])
+      d_low = float(lows[k])
+      d_close = float(closes[k])
+      d_ema200 = float(ema200[k])
+      d_avg_to = float(avg_to[k])
+      curr_dt = dates[k]
 
-    if not is_crossed:
-      return None, None, None
+      # Track that price moved above pullback zone before pulling back into it
+      if d_close > dz_high or d_high > dz_high:
+        seen_above_zone = True
 
-    dist_from_swing_pct = ((d_close - sw_lvl) / sw_lvl) * 100.0
-    max_run_up_pct = ((max_post_high - sw_lvl) / sw_lvl) * 100.0
-    above_200ema_str = "YES" if d_close > d_ema200 else "NO"
-    as_of_str = df_d.index[-1].strftime("%Y-%m-%d")
-    sw_date_str = sw["swing_date"].strftime("%Y-%m")
-    avg_to_cr = round(d_avg_to / 10_000_000, 2)
-    tv_link = tradingview_formula(sym_clean)
+      prior_max = running_max_high
+      running_max_high = max(running_max_high, d_high)
 
-    crossed_row = [
-        sym_clean,
-        sw_date_str,
-        round(sw_lvl, 2),
-        round(d_close, 2),
-        round(dist_from_swing_pct, 2),
-        round(max_run_up_pct, 2),
-        avg_to_cr,
-        above_200ema_str,
-        as_of_str,
-        tv_link,
-    ]
+      if not seen_above_zone:
+        continue
+      if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
+        continue
+      if d_close >= prior_max:
+        continue
 
-    in_or_near_dz = (d_low <= dz_high) and (d_close >= dz_low)
-    has_pullback = (max_run_up_pct >= min_run_pct) and (d_close < max_post_high)
+      in_pullback_zone = (d_low <= dz_high) and (d_close >= dz_low)
+      if in_pullback_zone:
+        bull_sig = get_bullish_signal(
+            float(opens[k - 1]),
+            float(highs[k - 1]),
+            float(lows[k - 1]),
+            float(closes[k - 1]),
+            d_open,
+            d_high,
+            d_low,
+            d_close,
+        )
+        if bull_sig:
+          sl_price = min(d_low, sw_lvl) * 0.99
+          risk_pts = d_close - sl_price
+          if risk_pts <= 0:
+            continue
 
-    if has_pullback and in_or_near_dz:
-      bull_sig = get_bullish_signal(
-          float(prev_d["Open"]),
-          float(prev_d["High"]),
-          float(prev_d["Low"]),
-          float(prev_d["Close"]),
-          d_open,
-          d_high,
-          d_low,
-          d_close,
-      )
-      if require_bullish_candle and not bull_sig:
-        return crossed_row, None, None
+          tp_price = d_close + (rr_ratio * risk_pts)
+          res, exit_dt, pnl = simulate_exit(sub, k, d_close, sl_price, tp_price)
+          if res is not None:
+            rows.append({
+                "Symbol": sym_clean,
+                "Signal": bull_sig,
+                "ATH_Swing_Date": sw["swing_date"].strftime("%Y-%m"),
+                "Break_Month": sw["break_date"].strftime("%Y-%m"),
+                "ATH_Level": round(sw_lvl, 2),
+                "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
+                "Exit_Date": exit_dt,
+                "Entry_Price": round(d_close, 2),
+                "SL_Price": round(sl_price, 2),
+                "TP_Price": round(tp_price, 2),
+                "Result": res,
+                "PnL_%": pnl,
+            })
+            break
 
-      cand_sl = min(d_low, sw_lvl) * 0.99
-      risk_pts = d_close - cand_sl
-      if risk_pts <= 0:
-        return crossed_row, None, None
-
-      tp_val = round(d_close + (rr_ratio * risk_pts), 2)
-      sig_label = bull_sig if bull_sig else "PULLBACK_IN_ZONE"
-      zone_str = f"{round(dz_low, 2)}-{round(dz_high, 2)}"
-
-      pullback_row = [
-          sym_clean,
-          sw_date_str,
-          zone_str,
-          round(d_close, 2),
-          round(max_run_up_pct, 2),
-          sig_label,
-          round(cand_sl, 2),
-          tp_val,
-          avg_to_cr,
-          as_of_str,
-          tv_link,
-      ]
-
-      ready_row = [
-          sym_clean,
-          sw_date_str,
-          zone_str,
-          round(d_close, 2),
-          round(max_run_up_pct, 2),
-          sig_label,
-          round(cand_sl, 2),
-          tp_val,
-          avg_to_cr,
-          tv_link,
-      ]
-
-    return crossed_row, pullback_row, ready_row
-
+    return rows
   except Exception:
-    return None, None, None
-
-
-def write_tab(sh, tab_name, title_line, headers, rows):
-  ws = (
-      sh.worksheet(tab_name)
-      if tab_name in [x.title for x in sh.worksheets()]
-      else sh.add_worksheet(tab_name, 1000, len(headers) + 2)
-  )
-  ws.clear()
-  ws.append_row([title_line])
-  ws.append_row(headers)
-  if rows:
-    ws.append_rows(rows, value_input_option="USER_ENTERED")
-  else:
-    ws.append_row(["No matching stocks found"])
+    return []
 
 
 # -------------------------------------------------------------
-# 2. RUN SCAN & UPDATE ALL THREE TABS FOR TOMORROW
+# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
-crossed_list = []
-pullback_list = []
-ready_list = []
-
+all_rows = []
 for sym in STOCKS:
-  c_row, p_row, r_row = scan_tomorrow_setups(
-      sym,
-      lookback=3,
-      rr_ratio=2.0,
-      min_turnover=20_000_000,
-      min_run_pct=3.0,
-      zone_tol_pct=1.0,
-      require_bullish_candle=True,
+  all_rows.extend(
+      backtest_ath_swing_daily_pullback(
+          sym,
+          lookback=3,
+          rr_ratio=2.0,
+          min_turnover=20_000_000,
+          zone_tol_pct=1.5,
+      )
   )
-  if c_row:
-    crossed_list.append(c_row)
-  if p_row:
-    pullback_list.append(p_row)
-  if r_row:
-    ready_list.append(r_row)
 
-run_stamp = datetime.now(IST).strftime("%d-%b-%Y %H:%M IST")
+if all_rows:
+  df_all = pd.DataFrame(all_rows)
+  tot = len(df_all)
+  w = len(df_all[df_all["Result"] == "WIN"])
+  l = len(df_all[df_all["Result"] == "LOSS"])
+  wr = round((w / tot) * 100, 2)
+  pnl = round(df_all["PnL_%"].sum(), 2)
 
-write_tab(
-    sh,
-    "SWING_CROSSED_READY",
-    f"SWING HIGH CROSSED (LOOKBACK=3, LIQUID) | {run_stamp}",
-    [
+  print("\n===========================================================")
+  print(" ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY PULLBACK")
+  print("===========================================================")
+  print(
+      f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
+      f" Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
+  )
+  print("===========================================================")
+
+  tab_name = "ATH_MSWING_DAILY_PULLBACK_BT"
+  try:
+    ws = (
+        sh.worksheet(tab_name)
+        if tab_name in [x.title for x in sh.worksheets()]
+        else sh.add_worksheet(tab_name, 4000, 15)
+    )
+    ws.clear()
+    ws.append_row([
+        "ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY PULLBACK |"
+        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+    ])
+    ws.append_row([
         "Symbol",
-        "Swing Date",
-        "Swing High",
-        "LTP / Close",
-        "Diff vs Swing %",
-        "Max Run-Up %",
-        "Avg Turnover (Cr)",
-        "Above 200 EMA",
-        "As Of Date",
-        "TradingView Chart",
-    ],
-    crossed_list,
-)
-
-write_tab(
-    sh,
-    "PULLBACK_NEAR_SWING",
-    f"PULLBACK NEAR SWING ZONE (LOOKBACK=3, LIQUID) | {run_stamp}",
-    [
-        "Symbol",
-        "Swing Date",
-        "Swing Zone (±1.0%)",
-        "LTP / Close",
-        "Max Run-Up %",
-        "Candle Signal",
-        "Indicative SL",
-        "Indicative TP (1:2)",
-        "Avg Turnover (Cr)",
-        "As Of Date",
-        "TradingView Chart",
-    ],
-    pullback_list,
-)
-
-write_tab(
-    sh,
-    "READY_FOR_TOMORROW",
-    f"READY FOR TOMORROW (STRICT PULLBACK + BULLISH CANDLE) | {run_stamp}",
-    [
-        "Symbol",
-        "Swing Date",
-        "Swing Zone (±1.0%)",
-        "LTP / Close",
-        "Max Run-Up %",
-        "Candle Signal",
-        "Indicative SL",
-        "Indicative TP (1:2)",
-        "Avg Turnover (Cr)",
-        "TradingView Chart",
-    ],
-    ready_list,
-)
-
-print(
-    "✅ Updated 'SWING_CROSSED_READY' ("
-    f"{len(crossed_list)}), 'PULLBACK_NEAR_SWING' ({len(pullback_list)}), &"
-    f" 'READY_FOR_TOMORROW' ({len(ready_list)}) with TradingView links!"
-)
+        "Signal",
+        "ATH Swing Date",
+        "Break Month",
+        "ATH Level",
+        "Entry Date",
+        "Exit Date",
+        "Entry Price",
+        "SL Price",
+        "TP Price",
+        "Result",
+        "PnL %",
+    ])
+    ws.append_rows(df_all.values.tolist(), value_input_option="USER_ENTERED")
+    print(f"✅ Saved backtest log to '{tab_name}'!")
+  except Exception as e:
+    print(f"❌ Sheet update error: {e}")
+else:
+  print("⚠️ Koi trade nahi mili.")
+    
