@@ -9,8 +9,8 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 print(
-    "=== CTD_SNIPER BACKTEST: ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY"
-    " PULLBACK ==="
+    "=== CTD_SNIPER BACKTEST: FRESH ATH MONTHLY SWING (3M/3M) BREAKOUT"
+    " ENTRY ==="
 )
 
 # -------------------------------------------------------------
@@ -74,7 +74,7 @@ except Exception as e:
 def get_bullish_signal(
     prev_o, prev_h, prev_l, prev_c, curr_o, curr_h, curr_l, curr_c
 ):
-  """Returns bullish reversal candle signal."""
+  """Returns bullish reversal/breakout candle signal."""
   total_range = curr_h - curr_l
   if total_range <= 1e-9 or curr_c <= 0:
     return ""
@@ -135,12 +135,10 @@ def get_ath_monthly_swing_breakout(df_m, lookback=3):
     if not (left_ok and right_ok):
       continue
 
-    # Check All-Time High up to bar j
     ath_so_far = max(float(highs[k]) for k in range(0, j + 1))
     if val < ath_so_far:
       continue
 
-    # Find first bar after j that crosses the ATH swing high
     break_idx = None
     for k in range(j + 1, n):
       if float(highs[k]) > val or float(closes[k]) > val:
@@ -180,12 +178,13 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_ath_swing_daily_pullback(
+def backtest_fresh_ath_breakout(
     symbol,
     lookback=3,
     rr_ratio=2.0,
     min_turnover=20_000_000,
-    zone_tol_pct=1.5,
+    max_bars_after_break=15,
+    max_above_pct=3.0,
 ):
   rows = []
   try:
@@ -229,11 +228,10 @@ def backtest_ath_swing_daily_pullback(
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
     sw_lvl = sw["level"]
-    dz_high = sw_lvl * (1.0 + zone_tol_pct / 100.0)
-    dz_low = sw_lvl * (1.0 - zone_tol_pct / 100.0)
+    max_entry_lvl = sw_lvl * (1.0 + max_above_pct / 100.0)
 
     sub = df_d[df_d.index >= sw["break_date"]]
-    if len(sub) < 3:
+    if len(sub) < 2:
       return rows
 
     opens = sub["Open"].values
@@ -244,10 +242,29 @@ def backtest_ath_swing_daily_pullback(
     avg_to = sub["Avg_Turnover_20D"].values
     dates = sub.index
 
-    seen_above_zone = False
-    running_max_high = float(highs[0])
+    # Look only in the initial fresh breakout window (`k` from 0 up to max_bars_after_break)
+    search_limit = min(len(sub), max_bars_after_break)
+    for k in range(0, search_limit):
+      if k == 0:
+        # Use previous day from full df_d if available for engulfing check
+        prev_slice = df_d[df_d.index < sub.index[0]]
+        if prev_slice.empty:
+          continue
+        prev_row = prev_slice.iloc[-1]
+        prev_o, prev_h, prev_l, prev_c = (
+            float(prev_row["Open"]),
+            float(prev_row["High"]),
+            float(prev_row["Low"]),
+            float(prev_row["Close"]),
+        )
+      else:
+        prev_o, prev_h, prev_l, prev_c = (
+            float(opens[k - 1]),
+            float(highs[k - 1]),
+            float(lows[k - 1]),
+            float(closes[k - 1]),
+        )
 
-    for k in range(1, len(sub)):
       d_open = float(opens[k])
       d_high = float(highs[k])
       d_low = float(lows[k])
@@ -256,56 +273,42 @@ def backtest_ath_swing_daily_pullback(
       d_avg_to = float(avg_to[k])
       curr_dt = dates[k]
 
-      # Track that price moved above pullback zone before pulling back into it
-      if d_close > dz_high or d_high > dz_high:
-        seen_above_zone = True
-
-      prior_max = running_max_high
-      running_max_high = max(running_max_high, d_high)
-
-      if not seen_above_zone:
-        continue
       if np.isnan(d_avg_to) or d_avg_to < min_turnover or d_close <= d_ema200:
         continue
-      if d_close >= prior_max:
+
+      # Fresh cross/breakout near/above ATH swing level (not already run far away)
+      is_fresh_break = (d_high > sw_lvl) and (d_close <= max_entry_lvl)
+      if not is_fresh_break:
         continue
 
-      in_pullback_zone = (d_low <= dz_high) and (d_close >= dz_low)
-      if in_pullback_zone:
-        bull_sig = get_bullish_signal(
-            float(opens[k - 1]),
-            float(highs[k - 1]),
-            float(lows[k - 1]),
-            float(closes[k - 1]),
-            d_open,
-            d_high,
-            d_low,
-            d_close,
-        )
-        if bull_sig:
-          sl_price = min(d_low, sw_lvl) * 0.99
-          risk_pts = d_close - sl_price
-          if risk_pts <= 0:
-            continue
+      bull_sig = get_bullish_signal(
+          prev_o, prev_h, prev_l, prev_c, d_open, d_high, d_low, d_close
+      )
+      if bull_sig:
+        entry_price = round(max(d_close, sw_lvl), 2)
+        sl_price = round(min(d_low, sw_lvl) * 0.99, 2)
+        risk_pts = entry_price - sl_price
+        if risk_pts <= 0:
+          continue
 
-          tp_price = d_close + (rr_ratio * risk_pts)
-          res, exit_dt, pnl = simulate_exit(sub, k, d_close, sl_price, tp_price)
-          if res is not None:
-            rows.append({
-                "Symbol": sym_clean,
-                "Signal": bull_sig,
-                "ATH_Swing_Date": sw["swing_date"].strftime("%Y-%m"),
-                "Break_Month": sw["break_date"].strftime("%Y-%m"),
-                "ATH_Level": round(sw_lvl, 2),
-                "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
-                "Exit_Date": exit_dt,
-                "Entry_Price": round(d_close, 2),
-                "SL_Price": round(sl_price, 2),
-                "TP_Price": round(tp_price, 2),
-                "Result": res,
-                "PnL_%": pnl,
-            })
-            break
+        tp_price = round(entry_price + (rr_ratio * risk_pts), 2)
+        res, exit_dt, pnl = simulate_exit(sub, k, entry_price, sl_price, tp_price)
+        if res is not None:
+          rows.append({
+              "Symbol": sym_clean,
+              "Signal": bull_sig,
+              "ATH_Swing_Date": sw["swing_date"].strftime("%Y-%m"),
+              "Break_Month": sw["break_date"].strftime("%Y-%m"),
+              "ATH_Level": round(sw_lvl, 2),
+              "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
+              "Exit_Date": exit_dt,
+              "Entry_Price": entry_price,
+              "SL_Price": sl_price,
+              "TP_Price": tp_price,
+              "Result": res,
+              "PnL_%": pnl,
+          })
+          break
 
     return rows
   except Exception:
@@ -318,12 +321,13 @@ def backtest_ath_swing_daily_pullback(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ath_swing_daily_pullback(
+      backtest_fresh_ath_breakout(
           sym,
           lookback=3,
           rr_ratio=2.0,
           min_turnover=20_000_000,
-          zone_tol_pct=1.5,
+          max_bars_after_break=15,
+          max_above_pct=3.0,
       )
   )
 
@@ -336,7 +340,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY PULLBACK")
+  print(" FRESH ATH MONTHLY SWING (3M/3M) BREAKOUT BACKTEST")
   print("===========================================================")
   print(
       f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
@@ -344,7 +348,7 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "ATH_MSWING_DAILY_PULLBACK_BT"
+  tab_name = "FRESH_ATH_SWING_BREAKOUT_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -353,7 +357,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "ATH MONTHLY SWING (3M/3M) + BREAKOUT + DAILY PULLBACK |"
+        "FRESH ATH MONTHLY SWING (3M/3M) BREAKOUT |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
