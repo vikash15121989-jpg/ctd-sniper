@@ -8,16 +8,19 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-MA_PERIOD = 20
+FAST_EMA = 10
+SLOW_EMA = 20
 LOOKBACK_10D = 10
 CONS_LOOKBACK = 5
-MAX_MA_DIST_PCT = 0.035
-MIN_TURNOVER = 30_000_000  # ₹3 Cr minimum 20D avg turnover for strong liquidity
+MAX_EMA_DIST_PCT = 0.035
+FVG_LOOKBACK = 15
+FVG_PROXIMITY_PCT = 0.015
+MIN_TURNOVER = 30_000_000  # ₹3 Cr
 RR_RATIO = 2.0
 
 print(
-    "=== CTD_SNIPER BACKTEST: 20-MA CONS + >10D MAX VOL + EXACT 10D HIGH"
-    " (₹3CR LIQ) ==="
+    "=== CTD_SNIPER BACKTEST: 20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL +"
+    " CLOSE>20EMA + EXACT 10D HIGH ==="
 )
 
 # -------------------------------------------------------------
@@ -116,6 +119,30 @@ def get_bullish_signal(
   return ""
 
 
+def is_near_bullish_fvg(
+    highs,
+    lows,
+    idx,
+    d_low,
+    d_high,
+    d_close,
+    lookback=FVG_LOOKBACK,
+    tol=FVG_PROXIMITY_PCT,
+):
+  start_m = max(2, idx - lookback)
+  for m in range(start_m, idx):
+    fvg_bottom = float(highs[m - 2])
+    fvg_top = float(lows[m])
+    if fvg_top > fvg_bottom and fvg_bottom > 0:
+      zone_low = fvg_bottom * (1.0 - tol)
+      zone_high = fvg_top * (1.0 + tol)
+      overlaps_or_near = (d_low <= zone_high) and (d_high >= zone_low)
+      close_near = zone_low <= d_close <= zone_high
+      if overlaps_or_near or close_near:
+        return True, round(fvg_bottom, 2), round(fvg_top, 2)
+  return False, None, None
+
+
 def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   highs = sub["High"].values
   lows = sub["Low"].values
@@ -137,12 +164,13 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_ma20_cons_10d_exact_high_liq(
+def backtest_ema10_gt_ema20_fvg_10d(
     symbol,
-    ma_period=MA_PERIOD,
+    fast_ema=FAST_EMA,
+    slow_ema=SLOW_EMA,
     lookback_10d=LOOKBACK_10D,
     cons_lookback=CONS_LOOKBACK,
-    max_ma_dist_pct=MAX_MA_DIST_PCT,
+    max_ema_dist_pct=MAX_EMA_DIST_PCT,
     rr_ratio=RR_RATIO,
     min_turnover=MIN_TURNOVER,
 ):
@@ -165,11 +193,12 @@ def backtest_ma20_cons_10d_exact_high_liq(
       df_d.columns = df_d.columns.get_level_values(0)
 
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
-    min_bars = ma_period + lookback_10d + cons_lookback + 2
+    min_bars = slow_ema + lookback_10d + cons_lookback + 2
     if len(df_d) < min_bars:
       return rows
 
-    df_d["SMA_20"] = df_d["Close"].rolling(window=ma_period).mean()
+    df_d["EMA_10"] = df_d["Close"].ewm(span=fast_ema, adjust=False).mean()
+    df_d["EMA_20"] = df_d["Close"].ewm(span=slow_ema, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
@@ -178,35 +207,43 @@ def backtest_ma20_cons_10d_exact_high_liq(
     lows = df_d["Low"].values
     closes = df_d["Close"].values
     vols = df_d["Volume"].values
-    sma20s = df_d["SMA_20"].values
+    ema10s = df_d["EMA_10"].values
+    ema20s = df_d["EMA_20"].values
     avg_to = df_d["Avg_Turnover_20D"].values
     dates = df_d.index
 
     last_exit_idx = -1
+    start_k = max(slow_ema, lookback_10d + 1)
 
-    for k in range(max(ma_period, lookback_10d + 1), len(df_d)):
+    for k in range(start_k, len(df_d)):
       if k <= last_exit_idx:
         continue
 
       d_avg_to = float(avg_to[k])
-      d_sma20 = float(sma20s[k])
+      d_ema10 = float(ema10s[k])
+      d_ema20 = float(ema20s[k])
       if np.isnan(d_avg_to) or d_avg_to < min_turnover:
         continue
-      if np.isnan(d_sma20) or d_sma20 <= 0:
+      if np.isnan(d_ema10) or np.isnan(d_ema20) or d_ema20 <= 0:
         continue
 
-      cons_start = max(ma_period, k - cons_lookback)
+      # 1. 10-EMA > 20-EMA
+      if d_ema10 <= d_ema20:
+        continue
+
+      # 2. Consolidation near 20-EMA over prior `cons_lookback` days
+      cons_start = max(slow_ema, k - cons_lookback)
       if cons_start >= k:
         continue
 
       consolidating = True
       for j in range(cons_start, k):
-        s_j = float(sma20s[j])
+        e20_j = float(ema20s[j])
         c_j = float(closes[j])
-        if np.isnan(s_j) or s_j <= 0:
+        if np.isnan(e20_j) or e20_j <= 0:
           consolidating = False
           break
-        if abs(c_j - s_j) / s_j > max_ma_dist_pct:
+        if abs(c_j - e20_j) / e20_j > max_ema_dist_pct:
           consolidating = False
           break
       if not consolidating:
@@ -226,7 +263,15 @@ def backtest_ma20_cons_10d_exact_high_liq(
       d_close = float(closes[k])
       d_vol = float(vols[k])
 
-      if d_high < max_high_10d or d_vol <= max_vol_10d:
+      # 3. Volume > 10D max volume, close > 20-EMA, and exact 10D high reached
+      if d_vol <= max_vol_10d or d_close <= d_ema20 or d_high < max_high_10d:
+        continue
+
+      # 4. Near bullish Fair Value Gap
+      near_fvg, fvg_low, fvg_top = is_near_bullish_fvg(
+          highs, lows, k, d_low, d_high, d_close
+      )
+      if not near_fvg:
         continue
 
       bull_sig = get_bullish_signal(
@@ -258,15 +303,15 @@ def backtest_ma20_cons_10d_exact_high_liq(
         exit_idx = int(np.where(dates.strftime("%Y-%m-%d") == exit_dt)[0][0])
         last_exit_idx = exit_idx
         vol_vs_10d = round(d_vol / max_vol_10d, 2) if max_vol_10d > 0 else 0.0
-        avg_to_cr = round(d_avg_to / 10_000_000, 2)
         rows.append({
             "Symbol": sym_clean,
             "Year": dates[k].strftime("%Y"),
             "Signal": bull_sig,
-            "Avg_TO_Cr": avg_to_cr,
-            "SMA_20": round(d_sma20, 2),
-            "Exact_10D_High": entry_price,
+            "FVG_Zone": f"{fvg_low}-{fvg_top}",
+            "EMA_10": round(d_ema10, 2),
+            "EMA_20": round(d_ema20, 2),
             "Close_Price": round(d_close, 2),
+            "Exact_10D_High": entry_price,
             "Vol_vs_10DMax": vol_vs_10d,
             "Entry_Date": dates[k].strftime("%Y-%m-%d"),
             "Exit_Date": exit_dt,
@@ -287,12 +332,13 @@ def backtest_ma20_cons_10d_exact_high_liq(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ma20_cons_10d_exact_high_liq(
+      backtest_ema10_gt_ema20_fvg_10d(
           sym,
-          ma_period=MA_PERIOD,
+          fast_ema=FAST_EMA,
+          slow_ema=SLOW_EMA,
           lookback_10d=LOOKBACK_10D,
           cons_lookback=CONS_LOOKBACK,
-          max_ma_dist_pct=MAX_MA_DIST_PCT,
+          max_ema_dist_pct=MAX_EMA_DIST_PCT,
           rr_ratio=RR_RATIO,
           min_turnover=MIN_TURNOVER,
       )
@@ -307,7 +353,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" 20-MA CONS + >10D MAX VOL + EXACT 10D HIGH (₹3CR LIQ)")
+  print(" 20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL + CLOSE>20EMA + 10D HIGH")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -326,7 +372,7 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "MA20_CONS_10D_EXACT_HIGH_LIQ_BT"
+  tab_name = "EMA10_GT_EMA20_FVG_10D_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -335,17 +381,18 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "20-MA CONS + >10D MAX VOL + EXACT 10D HIGH (₹3CR LIQ) |"
-        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL + CLOSE>20EMA + 10D HIGH"
+        f" | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
         "Symbol",
         "Year",
         "Signal",
-        "Avg TO (₹ Cr)",
-        "SMA 20",
-        "Exact 10D High (Entry)",
+        "FVG Zone",
+        "EMA 10",
+        "EMA 20",
         "Close Price",
+        "Exact 10D High (Entry)",
         "Vol vs 10D Max",
         "Entry Date",
         "Exit Date",
