@@ -8,14 +8,12 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-MIN_ATH_AGE_MONTHS = 3
-MIN_VOL_RATIO = 1.2
 MIN_TURNOVER = 20_000_000
 RR_RATIO = 2.0
 
 print(
-    "=== CTD_SNIPER BACKTEST: ROLLING ATH (3M+ BASE) + DAILY CLOSE +"
-    " 1.2X VOL ==="
+    "=== CTD_SNIPER BACKTEST: LIVE-FEEL YEARLY ROLLING ATH BREAKOUT"
+    " ==="
 )
 
 # -------------------------------------------------------------
@@ -145,16 +143,8 @@ def get_confirmed_monthly_ath_before_date(df_m_completed, target_dt):
   return float(highs[idx]), past_m.index[idx]
 
 
-def months_between(earlier_dt, later_dt):
-  return (later_dt.year - earlier_dt.year) * 12 + (
-      later_dt.month - earlier_dt.month
-  )
-
-
-def backtest_ath_3m_12x_breakout(
+def backtest_live_feel_stock(
     symbol,
-    min_age_months=MIN_ATH_AGE_MONTHS,
-    min_vol_ratio=MIN_VOL_RATIO,
     rr_ratio=RR_RATIO,
     min_turnover=MIN_TURNOVER,
 ):
@@ -197,15 +187,12 @@ def backtest_ath_3m_12x_breakout(
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
-    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=20).mean()
 
     opens = df_d["Open"].values
     highs = df_d["High"].values
     lows = df_d["Low"].values
     closes = df_d["Close"].values
-    vols = df_d["Volume"].values
     avg_to = df_d["Avg_Turnover_20D"].values
-    avg_vol = df_d["Avg_Vol_20D"].values
     dates = df_d.index
 
     last_triggered_ath_lvl = None
@@ -224,21 +211,13 @@ def backtest_ath_3m_12x_breakout(
       ):
         continue
 
-      age_m = months_between(ath_month_dt, curr_dt)
-      if age_m < min_age_months:
-        continue
-
       d_open = float(opens[k])
       d_high = float(highs[k])
       d_low = float(lows[k])
       d_close = float(closes[k])
-      d_vol = float(vols[k])
       d_avg_to = float(avg_to[k])
-      d_avg_vol = float(avg_vol[k])
 
       if np.isnan(d_avg_to) or d_avg_to < min_turnover:
-        continue
-      if np.isnan(d_avg_vol) or d_avg_vol <= 0 or d_vol < (min_vol_ratio * d_avg_vol):
         continue
       if d_close <= ath_lvl:
         continue
@@ -266,14 +245,12 @@ def backtest_ath_3m_12x_breakout(
       res, exit_dt, pnl = simulate_exit(df_d, k, entry_price, sl_price, tp_price)
       if res is not None:
         last_triggered_ath_lvl = ath_lvl
-        vol_mult = round(d_vol / d_avg_vol, 2)
         rows.append({
             "Symbol": sym_clean,
+            "Year": curr_dt.strftime("%Y"),
             "Signal": bull_sig,
             "ATH_Month": ath_month_dt.strftime("%Y-%m"),
-            "ATH_Age_M": age_m,
             "Monthly_ATH": round(ath_lvl, 2),
-            "Vol_Mult": vol_mult,
             "Entry_Date": curr_dt.strftime("%Y-%m-%d"),
             "Exit_Date": exit_dt,
             "Entry_Price": entry_price,
@@ -289,15 +266,13 @@ def backtest_ath_3m_12x_breakout(
 
 
 # -------------------------------------------------------------
-# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN BACKTEST, PRINT YEAR-BY-YEAR SUMMARY & SAVE TO SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ath_3m_12x_breakout(
+      backtest_live_feel_stock(
           sym,
-          min_age_months=MIN_ATH_AGE_MONTHS,
-          min_vol_ratio=MIN_VOL_RATIO,
           rr_ratio=RR_RATIO,
           min_turnover=MIN_TURNOVER,
       )
@@ -312,33 +287,43 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" ROLLING ATH (3M+ BASE) + DAILY CLOSE + 1.2X VOL BACKTEST")
+  print(" LIVE-FEEL YEARLY ROLLING ATH BREAKOUT SUMMARY")
   print("===========================================================")
+  for yr, grp in df_all.groupby("Year", sort=True):
+    y_tot = len(grp)
+    y_w = len(grp[grp["Result"] == "WIN"])
+    y_l = len(grp[grp["Result"] == "LOSS"])
+    y_wr = round((y_w / y_tot) * 100, 2) if y_tot else 0.0
+    y_pnl = round(grp["PnL_%"].sum(), 2)
+    print(
+        f" YEAR {yr} | Trades: {y_tot:<4} | Wins: {y_w:<4} | Losses:"
+        f" {y_l:<4} | Win Rate: {y_wr:>6}% | PnL: {y_pnl:>8}%"
+    )
+  print("-----------------------------------------------------------")
   print(
       f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
       f" Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
   )
   print("===========================================================")
 
-  tab_name = "ATH_3M_BASE_12X_VOL_BT"
+  tab_name = "LIVE_FEEL_YEARLY_ATH_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
         if tab_name in [x.title for x in sh.worksheets()]
-        else sh.add_worksheet(tab_name, 4000, 15)
+        else sh.add_worksheet(tab_name, 5000, 15)
     )
     ws.clear()
     ws.append_row([
-        "ROLLING ATH (3M+ BASE) + DAILY CLOSE + 1.2X VOL |"
+        "LIVE-FEEL YEARLY ROLLING ATH BREAKOUT |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
         "Symbol",
+        "Year",
         "Signal",
         "ATH Month",
-        "ATH Age (M)",
         "Monthly ATH",
-        "Vol Mult",
         "Entry Date",
         "Exit Date",
         "Entry Price",
