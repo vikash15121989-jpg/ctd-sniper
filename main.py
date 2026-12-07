@@ -12,15 +12,16 @@ FAST_EMA = 10
 SLOW_EMA = 20
 LOOKBACK_10D = 10
 CONS_LOOKBACK = 5
-MAX_EMA_DIST_PCT = 0.035
-FVG_LOOKBACK = 15
-FVG_PROXIMITY_PCT = 0.015
-MIN_TURNOVER = 30_000_000  # ₹3 Cr
+CROSS_LOOKBACK = 3
+MAX_EMA_DIST_PCT = 0.030
+WK_SWING_LEFT = 3
+WK_SWING_RIGHT = 3
+MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
 print(
-    "=== CTD_SNIPER BACKTEST: 20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL +"
-    " CLOSE>20EMA + EXACT 10D HIGH ==="
+    "=== CTD_SNIPER BACKTEST | WK BULLISH CHoCH (3L/3R) + 10EMA CROSS + 20EMA"
+    " CONS + 10D HIGH ==="
 )
 
 # -------------------------------------------------------------
@@ -119,30 +120,6 @@ def get_bullish_signal(
   return ""
 
 
-def is_near_bullish_fvg(
-    highs,
-    lows,
-    idx,
-    d_low,
-    d_high,
-    d_close,
-    lookback=FVG_LOOKBACK,
-    tol=FVG_PROXIMITY_PCT,
-):
-  start_m = max(2, idx - lookback)
-  for m in range(start_m, idx):
-    fvg_bottom = float(highs[m - 2])
-    fvg_top = float(lows[m])
-    if fvg_top > fvg_bottom and fvg_bottom > 0:
-      zone_low = fvg_bottom * (1.0 - tol)
-      zone_high = fvg_top * (1.0 + tol)
-      overlaps_or_near = (d_low <= zone_high) and (d_high >= zone_low)
-      close_near = zone_low <= d_close <= zone_high
-      if overlaps_or_near or close_near:
-        return True, round(fvg_bottom, 2), round(fvg_top, 2)
-  return False, None, None
-
-
 def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   highs = sub["High"].values
   lows = sub["Low"].values
@@ -164,7 +141,87 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def backtest_ema10_gt_ema20_fvg_10d(
+# ORDER 1: Weekly Bullish CHoCH with 3 left & 3 right swing highs
+def step1_weekly_bullish_choch_3lr(
+    df_w, target_dt, left=WK_SWING_LEFT, right=WK_SWING_RIGHT
+):
+  if df_w is None or df_w.empty:
+    return False, None
+
+  past_w = df_w[df_w.index <= target_dt]
+  min_w_bars = left + right + 3
+  if len(past_w) < min_w_bars:
+    return False, None
+
+  w_highs = past_w["High"].values.astype(float)
+  w_closes = past_w["Close"].values.astype(float)
+
+  pivot_highs = []
+  end_idx = len(past_w) - right
+  for idx in range(left, end_idx):
+    h_val = w_highs[idx]
+    left_ok = all(h_val > w_highs[idx - l] for l in range(1, left + 1))
+    right_ok = all(h_val >= w_highs[idx + r] for r in range(1, right + 1))
+    if left_ok and right_ok:
+      pivot_highs.append((idx, h_val))
+
+  if len(pivot_highs) < 2:
+    return False, None
+
+  prev_swing_idx, prev_swing_high = pivot_highs[-2]
+  last_swing_idx, last_swing_high = pivot_highs[-1]
+
+  is_lower_high_or_pullback = last_swing_high <= prev_swing_high * 1.02
+  recent_close_max = float(np.max(w_closes[last_swing_idx + 1 :]))
+  broke_above_swing = recent_close_max > last_swing_high
+
+  if is_lower_high_or_pullback and broke_above_swing:
+    return True, round(last_swing_high, 2)
+  return False, None
+
+
+# ORDER 2: 10-EMA Crosses Above 20-EMA
+def step2_ema10_crosses_ema20(ema10s, ema20s, k, lookback=CROSS_LOOKBACK):
+  if k < 1:
+    return False
+  curr_10 = float(ema10s[k])
+  curr_20 = float(ema20s[k])
+  if np.isnan(curr_10) or np.isnan(curr_20) or curr_10 <= curr_20:
+    return False
+
+  start_idx = max(0, k - lookback)
+  for j in range(start_idx, k):
+    e10_j = float(ema10s[j])
+    e20_j = float(ema20s[j])
+    if not np.isnan(e10_j) and not np.isnan(e20_j) and e10_j <= e20_j:
+      return True
+  return False
+
+
+# ORDER 3: 20-EMA Consolidation
+def step3_ema20_consolidation(
+    closes,
+    ema20s,
+    k,
+    slow_ema=SLOW_EMA,
+    cons_lookback=CONS_LOOKBACK,
+    max_dist=MAX_EMA_DIST_PCT,
+):
+  cons_start = max(slow_ema, k - cons_lookback)
+  if cons_start >= k:
+    return False
+
+  for j in range(cons_start, k):
+    e20_j = float(ema20s[j])
+    c_j = float(closes[j])
+    if np.isnan(e20_j) or e20_j <= 0:
+      return False
+    if abs(c_j - e20_j) / e20_j > max_dist:
+      return False
+  return True
+
+
+def backtest_wk_choch3_pipeline(
     symbol,
     fast_ema=FAST_EMA,
     slow_ema=SLOW_EMA,
@@ -186,15 +243,32 @@ def backtest_ema10_gt_ema20_fvg_10d(
         progress=False,
         threads=False,
     )
+    df_w = yf.download(
+        ticker,
+        start="2015-01-01",
+        interval="1wk",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+    )
 
-    if df_d is None or df_d.empty:
+    if df_d is None or df_d.empty or df_w is None or df_w.empty:
       return rows
     if isinstance(df_d.columns, pd.MultiIndex):
       df_d.columns = df_d.columns.get_level_values(0)
+    if isinstance(df_w.columns, pd.MultiIndex):
+      df_w.columns = df_w.columns.get_level_values(0)
 
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
+    df_w.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
+
+    if df_d.index.tz is not None:
+      df_d.index = df_d.index.tz_localize(None)
+    if df_w.index.tz is not None:
+      df_w.index = df_w.index.tz_localize(None)
+
     min_bars = slow_ema + lookback_10d + cons_lookback + 2
-    if len(df_d) < min_bars:
+    if len(df_d) < min_bars or len(df_w) < (WK_SWING_LEFT + WK_SWING_RIGHT + 3):
       return rows
 
     df_d["EMA_10"] = df_d["Close"].ewm(span=fast_ema, adjust=False).mean()
@@ -227,28 +301,22 @@ def backtest_ema10_gt_ema20_fvg_10d(
       if np.isnan(d_ema10) or np.isnan(d_ema20) or d_ema20 <= 0:
         continue
 
-      # 1. 10-EMA > 20-EMA
-      if d_ema10 <= d_ema20:
+      # ORDER 1: Weekly Bullish CHoCH (3 left, 3 right swing highs)
+      choch_ok, choch_lvl = step1_weekly_bullish_choch_3lr(df_w, dates[k])
+      if not choch_ok:
         continue
 
-      # 2. Consolidation near 20-EMA over prior `cons_lookback` days
-      cons_start = max(slow_ema, k - cons_lookback)
-      if cons_start >= k:
+      # ORDER 2: 10-EMA crosses above 20-EMA
+      if not step2_ema10_crosses_ema20(ema10s, ema20s, k, CROSS_LOOKBACK):
         continue
 
-      consolidating = True
-      for j in range(cons_start, k):
-        e20_j = float(ema20s[j])
-        c_j = float(closes[j])
-        if np.isnan(e20_j) or e20_j <= 0:
-          consolidating = False
-          break
-        if abs(c_j - e20_j) / e20_j > max_ema_dist_pct:
-          consolidating = False
-          break
-      if not consolidating:
+      # ORDER 3: 20-EMA consolidation
+      if not step3_ema20_consolidation(
+          closes, ema20s, k, slow_ema, cons_lookback, max_ema_dist_pct
+      ):
         continue
 
+      # ORDER 4: Volume > 10D max, close > 20-EMA, exact 10D high entry
       prev_10d_highs = highs[k - lookback_10d : k]
       prev_10d_vols = vols[k - lookback_10d : k]
       if len(prev_10d_highs) < lookback_10d or len(prev_10d_vols) < lookback_10d:
@@ -263,15 +331,7 @@ def backtest_ema10_gt_ema20_fvg_10d(
       d_close = float(closes[k])
       d_vol = float(vols[k])
 
-      # 3. Volume > 10D max volume, close > 20-EMA, and exact 10D high reached
       if d_vol <= max_vol_10d or d_close <= d_ema20 or d_high < max_high_10d:
-        continue
-
-      # 4. Near bullish Fair Value Gap
-      near_fvg, fvg_low, fvg_top = is_near_bullish_fvg(
-          highs, lows, k, d_low, d_high, d_close
-      )
-      if not near_fvg:
         continue
 
       bull_sig = get_bullish_signal(
@@ -307,7 +367,7 @@ def backtest_ema10_gt_ema20_fvg_10d(
             "Symbol": sym_clean,
             "Year": dates[k].strftime("%Y"),
             "Signal": bull_sig,
-            "FVG_Zone": f"{fvg_low}-{fvg_top}",
+            "Wk_CHoCH_3LR": choch_lvl,
             "EMA_10": round(d_ema10, 2),
             "EMA_20": round(d_ema20, 2),
             "Close_Price": round(d_close, 2),
@@ -332,7 +392,7 @@ def backtest_ema10_gt_ema20_fvg_10d(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ema10_gt_ema20_fvg_10d(
+      backtest_wk_choch3_pipeline(
           sym,
           fast_ema=FAST_EMA,
           slow_ema=SLOW_EMA,
@@ -351,9 +411,11 @@ if all_rows:
   l = len(df_all[df_all["Result"] == "LOSS"])
   wr = round((w / tot) * 100, 2)
   pnl = round(df_all["PnL_%"].sum(), 2)
+  num_years = max(1, df_all["Year"].nunique())
+  avg_trades_per_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" 20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL + CLOSE>20EMA + 10D HIGH")
+  print(" WK BULLISH CHoCH (3L/3R) + 10EMA CROSS + 20EMA CONS + 10D HIGH")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -367,12 +429,12 @@ if all_rows:
     )
   print("-----------------------------------------------------------")
   print(
-      f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
-      f" Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
+      f" OVERALL | Trades: {tot:<4} (~{avg_trades_per_yr}/yr) | Wins: {w:<4} |"
+      f" Losses: {l:<4} | Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
   )
   print("===========================================================")
 
-  tab_name = "EMA10_GT_EMA20_FVG_10D_BT"
+  tab_name = "EMA10_CROSS_WK_CHOCH3_10D_O3_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -381,14 +443,14 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "20-EMA CONS + 10EMA>20EMA + FVG + >10D VOL + CLOSE>20EMA + 10D HIGH"
-        f" | {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "WK BULLISH CHoCH (3L/3R) + 10EMA CROSS + 20EMA CONS + 10D HIGH |"
+        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
         "Symbol",
         "Year",
         "Signal",
-        "FVG Zone",
+        "Weekly CHoCH (3L/3R)",
         "EMA 10",
         "EMA 20",
         "Close Price",
