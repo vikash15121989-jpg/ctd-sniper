@@ -8,14 +8,14 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-MIN_ATH_AGE_MONTHS = 6
-MIN_VOL_RATIO = 1.5
+MIN_ATH_AGE_MONTHS = 3
+MIN_VOL_RATIO = 1.2
 MIN_TURNOVER = 20_000_000
 RR_RATIO = 2.0
 
 print(
-    "=== CTD_SNIPER BACKTEST: ROLLING ATH (6M+ BASE) + DAILY CLOSE +"
-    " 1.5X VOL ==="
+    "=== CTD_SNIPER BACKTEST: ROLLING ATH (3M+ BASE) + DAILY CLOSE +"
+    " 1.2X VOL ==="
 )
 
 # -------------------------------------------------------------
@@ -151,7 +151,7 @@ def months_between(earlier_dt, later_dt):
   )
 
 
-def backtest_ath_filtered_breakout(
+def backtest_ath_3m_12x_breakout(
     symbol,
     min_age_months=MIN_ATH_AGE_MONTHS,
     min_vol_ratio=MIN_VOL_RATIO,
@@ -218,7 +218,6 @@ def backtest_ath_filtered_breakout(
       if ath_lvl is None or ath_month_dt is None:
         continue
 
-      # Lock ATH level once triggered so repeated minor re-crosses don't fire
       if (
           last_triggered_ath_lvl is not None
           and abs(ath_lvl - last_triggered_ath_lvl) <= 1e-6
@@ -295,7 +294,7 @@ def backtest_ath_filtered_breakout(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_ath_filtered_breakout(
+      backtest_ath_3m_12x_breakout(
           sym,
           min_age_months=MIN_ATH_AGE_MONTHS,
           min_vol_ratio=MIN_VOL_RATIO,
@@ -313,7 +312,7 @@ if all_rows:
   pnl = round(df_all["PnL_%"].sum(), 2)
 
   print("\n===========================================================")
-  print(" ROLLING ATH (6M+ BASE) + DAILY CLOSE + 1.5X VOL BACKTEST")
+  print(" ROLLING ATH (3M+ BASE) + DAILY CLOSE + 1.2X VOL BACKTEST")
   print("===========================================================")
   print(
       f" OVERALL | Trades: {tot:<4} | Wins: {w:<4} | Losses: {l:<4} |"
@@ -321,7 +320,7 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "ATH_6M_BASE_15X_VOL_BT"
+  tab_name = "ATH_3M_BASE_12X_VOL_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -330,7 +329,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "ROLLING ATH (6M+ BASE) + DAILY CLOSE + 1.5X VOL |"
+        "ROLLING ATH (3M+ BASE) + DAILY CLOSE + 1.2X VOL |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
