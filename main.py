@@ -8,15 +8,18 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
+EMA_PERIOD = 20
 LOOKBACK_10D = 10
+CONS_LOOKBACK = 5
+MAX_EMA_DIST_PCT = 0.030  # Within 3.0% of 20-EMA during consolidation
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
 MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
 print(
-    "=== CTD_SNIPER BACKTEST (NO EMA): WK BULLISH CHoCH (3L/3R) + >10D VOL +"
-    " EXACT 10D HIGH ==="
+    "=== CTD_SNIPER BACKTEST: WK BULLISH CHoCH (3L/3R) -> 20-EMA CONS -> >10D"
+    " VOL -> EXACT 10D HIGH ==="
 )
 
 # -------------------------------------------------------------
@@ -98,13 +101,10 @@ def simulate_exit(sub, start_k, entry_price, sl_price, tp_price):
   return None, None, None
 
 
-def has_weekly_bullish_choch_3lr(
+# STEP 1: Weekly Bullish CHoCH (3 left & 3 right swing highs)
+def step1_weekly_bullish_choch_3lr(
     df_w, target_dt, left=WK_SWING_LEFT, right=WK_SWING_RIGHT
 ):
-  """
-    Checks confirmed weekly bars up to `target_dt` for a Bullish CHoCH using 3 left & 3 right
-    weekly swing highs, returning (is_choch, swing_high_level, break_date_str).
-    """
   if df_w is None or df_w.empty:
     return False, None, None
 
@@ -138,14 +138,40 @@ def has_weekly_bullish_choch_3lr(
 
   for w_i in range(last_swing_idx + 1, len(past_w)):
     if w_closes[w_i] > last_swing_high:
-      return True, round(last_swing_high, 2), w_dates[w_i].strftime("%Y-%m-%d")
+      return True, round(last_swing_high, 2), w_dates[w_i]
 
   return False, None, None
 
 
-def backtest_choch_vol10d_10dhigh_no_ema(
+# STEP 2: Consolidation near 20-EMA
+def step2_ema20_consolidation(
+    closes,
+    ema20s,
+    k,
+    ema_period=EMA_PERIOD,
+    cons_lookback=CONS_LOOKBACK,
+    max_dist=MAX_EMA_DIST_PCT,
+):
+  cons_start = max(ema_period, k - cons_lookback)
+  if cons_start >= k:
+    return False
+
+  for j in range(cons_start, k):
+    e20_j = float(ema20s[j])
+    c_j = float(closes[j])
+    if np.isnan(e20_j) or e20_j <= 0:
+      return False
+    if abs(c_j - e20_j) / e20_j > max_dist:
+      return False
+  return True
+
+
+def backtest_choch_ema20_cons_10d(
     symbol,
+    ema_period=EMA_PERIOD,
     lookback_10d=LOOKBACK_10D,
+    cons_lookback=CONS_LOOKBACK,
+    max_ema_dist_pct=MAX_EMA_DIST_PCT,
     rr_ratio=RR_RATIO,
     min_turnover=MIN_TURNOVER,
 ):
@@ -185,10 +211,11 @@ def backtest_choch_vol10d_10dhigh_no_ema(
     if df_w.index.tz is not None:
       df_w.index = df_w.index.tz_localize(None)
 
-    min_bars = lookback_10d + 20
+    min_bars = ema_period + lookback_10d + cons_lookback + 2
     if len(df_d) < min_bars or len(df_w) < (WK_SWING_LEFT + WK_SWING_RIGHT + 3):
       return rows
 
+    df_d["EMA_20"] = df_d["Close"].ewm(span=ema_period, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
 
@@ -196,20 +223,38 @@ def backtest_choch_vol10d_10dhigh_no_ema(
     lows = df_d["Low"].values
     closes = df_d["Close"].values
     vols = df_d["Volume"].values
+    ema20s = df_d["EMA_20"].values
     avg_to = df_d["Avg_Turnover_20D"].values
     dates = df_d.index
 
     last_exit_idx = -1
-    start_k = max(20, lookback_10d + 1)
+    start_k = max(ema_period, lookback_10d + 1)
 
     for k in range(start_k, len(df_d)):
       if k <= last_exit_idx:
         continue
 
       d_avg_to = float(avg_to[k])
+      d_ema20 = float(ema20s[k])
       if np.isnan(d_avg_to) or d_avg_to < min_turnover:
         continue
+      if np.isnan(d_ema20) or d_ema20 <= 0:
+        continue
 
+      # STEP 1: Weekly Bullish CHoCH (3L/3R) confirmed before/at entry date
+      choch_ok, choch_lvl, choch_wk_dt = step1_weekly_bullish_choch_3lr(
+          df_w, dates[k]
+      )
+      if not choch_ok or dates[k] < choch_wk_dt:
+        continue
+
+      # STEP 2: Consolidation near 20-EMA over prior `cons_lookback` sessions
+      if not step2_ema20_consolidation(
+          closes, ema20s, k, ema_period, cons_lookback, max_ema_dist_pct
+      ):
+        continue
+
+      # STEP 3: Volume > 10D max volume, close > 20-EMA, exact 10D high entry
       prev_10d_highs = highs[k - lookback_10d : k]
       prev_10d_vols = vols[k - lookback_10d : k]
       if len(prev_10d_highs) < lookback_10d or len(prev_10d_vols) < lookback_10d:
@@ -223,15 +268,7 @@ def backtest_choch_vol10d_10dhigh_no_ema(
       d_close = float(closes[k])
       d_vol = float(vols[k])
 
-      # Volume > 10D max volume and exact 10D high reached
-      if d_vol <= max_vol_10d or d_high < max_high_10d:
-        continue
-
-      # Weekly Bullish CHoCH confirmed up to current date
-      choch_ok, choch_lvl, choch_wk_dt = has_weekly_bullish_choch_3lr(
-          df_w, dates[k]
-      )
-      if not choch_ok:
+      if d_vol <= max_vol_10d or d_close <= d_ema20 or d_high < max_high_10d:
         continue
 
       entry_price = round(max_high_10d, 2)
@@ -254,7 +291,8 @@ def backtest_choch_vol10d_10dhigh_no_ema(
             "Symbol": sym_clean,
             "Year": dates[k].strftime("%Y"),
             "Wk_CHoCH_Lvl": choch_lvl,
-            "Wk_Break_Date": choch_wk_dt,
+            "Wk_Break_Date": choch_wk_dt.strftime("%Y-%m-%d"),
+            "EMA_20": round(d_ema20, 2),
             "Close_Price": round(d_close, 2),
             "Exact_10D_High": entry_price,
             "Vol_vs_10DMax": vol_vs_10d,
@@ -277,9 +315,12 @@ def backtest_choch_vol10d_10dhigh_no_ema(
 all_rows = []
 for sym in STOCKS:
   all_rows.extend(
-      backtest_choch_vol10d_10dhigh_no_ema(
+      backtest_choch_ema20_cons_10d(
           sym,
+          ema_period=EMA_PERIOD,
           lookback_10d=LOOKBACK_10D,
+          cons_lookback=CONS_LOOKBACK,
+          max_ema_dist_pct=MAX_EMA_DIST_PCT,
           rr_ratio=RR_RATIO,
           min_turnover=MIN_TURNOVER,
       )
@@ -296,7 +337,7 @@ if all_rows:
   avg_trades_per_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" WK BULLISH CHoCH (3L/3R) + >10D VOL + EXACT 10D HIGH (NO EMA)")
+  print(" WK BULLISH CHoCH (3L/3R) -> 20-EMA CONS -> >10D VOL -> 10D HIGH")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -315,7 +356,7 @@ if all_rows:
   )
   print("===========================================================")
 
-  tab_name = "WK_CHOCH3_VOL10D_10DHIGH_BT"
+  tab_name = "WK_CHOCH3_EMA20_CONS_10D_BT"
   try:
     ws = (
         sh.worksheet(tab_name)
@@ -324,14 +365,15 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "WK BULLISH CHoCH (3L/3R) + >10D VOL + EXACT 10D HIGH (NO EMA) |"
-        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "WK BULLISH CHoCH (3L/3R) -> 20-EMA CONS -> >10D VOL -> EXACT 10D"
+        f" HIGH | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row([
         "Symbol",
         "Year",
         "Weekly CHoCH Level",
         "Weekly Break Date",
+        "EMA 20",
         "Close Price",
         "Exact 10D High (Entry)",
         "Vol vs 10D Max",
