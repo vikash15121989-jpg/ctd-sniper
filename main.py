@@ -8,18 +8,22 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-MC_LOOKBACK = 3  # Encompasses prior 3 candles' high & low
-MAX_WAIT_BARS = 15  # Max bars to wait for MC high break while MC low stays intact
+LOOKBACK_20D = 20
+POC_BINS = 16
+CHOCH_ZONE_PCT = 0.020      # ±2.0% around CHoCH level to find CHoCH PoC
+RETEST_POC_BAND = 0.015     # Within ±1.5% of CHoCH PoC during retest
+RETEST_SEARCH_DAYS = 20
+ENTRY_WAIT_DAYS = 5
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
 MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_MASTER_CANDLE_BT"
+TAB_NAME = "WK_CHOCH3_BREAK_LOWVOL_RETEST_CHOCH_POC_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: WK CHoCH (3L/3R) -> MASTER CANDLE (LOW INTACT ->"
-    " HIGH ENTRY) ==="
+    "=== CTD_SNIPER BACKTEST: WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO"
+    " CHoCH PoC + BULLISH CANDLE ==="
 )
 
 # -------------------------------------------------------------
@@ -77,19 +81,18 @@ except Exception as e:
   STOCKS = []
 
 
-def step1_weekly_bullish_choch_3lr(
+def get_weekly_choch_level(
     df_w, target_dt, left=WK_SWING_LEFT, right=WK_SWING_RIGHT
 ):
   if df_w is None or df_w.empty:
-    return False, None, None
+    return None, None
 
   past_w = df_w[df_w.index <= target_dt]
   min_w_bars = left + right + 3
   if len(past_w) < min_w_bars:
-    return False, None, None
+    return None, None
 
   w_highs = past_w["High"].values.astype(float)
-  w_closes = past_w["Close"].values.astype(float)
   w_dates = past_w.index
 
   pivot_highs = []
@@ -99,90 +102,88 @@ def step1_weekly_bullish_choch_3lr(
     left_ok = all(h_val > w_highs[idx - l] for l in range(1, left + 1))
     right_ok = all(h_val >= w_highs[idx + r] for r in range(1, right + 1))
     if left_ok and right_ok:
-      pivot_highs.append((idx, h_val))
+      pivot_highs.append((idx, float(h_val), w_dates[idx]))
 
   if len(pivot_highs) < 2:
-    return False, None, None
+    return None, None
 
-  prev_swing_high = pivot_highs[-2][1]
-  last_swing_idx, last_swing_high = pivot_highs[-1]
+  prev_h = pivot_highs[-2][1]
+  last_h = pivot_highs[-1][1]
+  last_dt = pivot_highs[-1][2]
 
-  if last_swing_high > prev_swing_high * 1.02:
-    return False, None, None
+  if last_h > prev_h * 1.02:
+    return None, None
 
-  for w_i in range(last_swing_idx + 1, len(past_w)):
-    if w_closes[w_i] > last_swing_high:
-      return True, round(last_swing_high, 2), w_dates[w_i]
-
-  return False, None, None
+  return round(last_h, 2), last_dt
 
 
-def is_master_candle(highs, lows, idx, lookback=MC_LOOKBACK):
-  if idx < lookback:
-    return False
-  prior_h = highs[idx - lookback : idx]
-  prior_l = lows[idx - lookback : idx]
-  if len(prior_h) < lookback or len(prior_l) < lookback:
-    return False
-
-  mc_h = float(highs[idx])
-  mc_l = float(lows[idx])
-  return (mc_h > float(np.max(prior_h))) and (mc_l < float(np.min(prior_l)))
-
-
-def simulate_mc_trade(highs, lows, dates, mc_idx, mc_high, mc_low, rr=RR_RATIO):
+def compute_choch_zone_poc(
+    highs, lows, vols, end_idx, choch_lvl, lookback=60, zone_pct=CHOCH_ZONE_PCT, bins=POC_BINS
+):
   """
-    Keeps Master Candle valid as long as low > mc_low.
-    If low <= mc_low before mc_high breaks -> invalidated (no trade).
-    When high >= mc_high -> enter at exact `mc_high`, SL at `mc_low`, TP at 1:2 RR.
+    Computes the Point of Control specifically around `choch_lvl` (±`zone_pct`)
+    using volume from prior daily sessions up to `end_idx`.
     """
+  start_idx = max(0, end_idx - lookback)
+  zone_low = choch_lvl * (1.0 - zone_pct)
+  zone_high = choch_lvl * (1.0 + zone_pct)
+
+  bin_edges = np.linspace(zone_low, zone_high, bins + 1)
+  bin_vols = np.zeros(bins, dtype=float)
+
+  for i in range(start_idx, end_idx + 1):
+    h_val = float(highs[i])
+    l_val = float(lows[i])
+    v_val = float(vols[i])
+    if np.isnan(v_val) or v_val <= 0 or h_val < zone_low or l_val > zone_high:
+      continue
+
+    c_range = max(1e-6, h_val - l_val)
+    for b in range(bins):
+      b_l, b_h = bin_edges[b], bin_edges[b + 1]
+      overlap = max(0.0, min(h_val, b_h) - max(l_val, b_l))
+      if overlap > 0:
+        bin_vols[b] += v_val * (overlap / c_range)
+
+  if float(np.max(bin_vols)) <= 0:
+    return round(float(choch_lvl), 2)
+
+  best_b = int(np.argmax(bin_vols))
+  poc_val = 0.5 * (bin_edges[best_b] + bin_edges[best_b + 1])
+  return round(float(poc_val), 2)
+
+
+def simulate_poc_entry_and_exit(
+    highs, lows, dates, sig_idx, entry_price, sl_price, tp_price, wait_days=ENTRY_WAIT_DAYS
+):
   n = len(highs)
-  limit_idx = min(n, mc_idx + 1 + MAX_WAIT_BARS)
-  entry_idx = None
+  max_wait = min(n, sig_idx + 1 + wait_days)
+  entry_k = None
 
-  for j in range(mc_idx + 1, limit_idx):
-    j_low = float(lows[j])
-    j_high = float(highs[j])
-
-    # Master candle low broken -> setup invalid
-    if j_low <= mc_low:
-      return None
-
-    # Master candle high broken while low still intact -> enter at exact mc_high
-    if j_high >= mc_high:
-      entry_idx = j
+  for m in range(sig_idx + 1, max_wait):
+    if float(lows[m]) <= sl_price:
+      return None, None, None, None, -1
+    if float(highs[m]) >= entry_price:
+      entry_k = m
       break
 
-  if entry_idx is None:
-    return None
+  if entry_k is None:
+    return None, None, None, None, -1
 
-  entry_price = round(mc_high, 2)
-  sl_price = round(mc_low, 2)
-  risk_pts = entry_price - sl_price
-  if risk_pts <= 0:
-    return None
+  entry_dt = dates[entry_k].strftime("%Y-%m-%d")
 
-  # Cap extreme wide stop risk at 8% so single outlier doesn't distort % stats
-  if (risk_pts / entry_price) > 0.08:
-    sl_price = round(entry_price * 0.92, 2)
-    risk_pts = entry_price - sl_price
-
-  tp_price = round(entry_price + (rr * risk_pts), 2)
-  entry_dt = dates[entry_idx].strftime("%Y-%m-%d")
-
-  for k in range(entry_idx + 1, n):
-    if float(lows[k]) <= sl_price:
+  for e in range(entry_k + 1, n):
+    if float(lows[e]) <= sl_price:
       pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-      return entry_dt, dates[k].strftime("%Y-%m-%d"), entry_price, sl_price, tp_price, "LOSS", pnl, k
-
-    if float(highs[k]) >= tp_price:
+      return entry_dt, dates[e].strftime("%Y-%m-%d"), "LOSS", pnl, e
+    if float(highs[e]) >= tp_price:
       pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-      return entry_dt, dates[k].strftime("%Y-%m-%d"), entry_price, sl_price, tp_price, "WIN", pnl, k
+      return entry_dt, dates[e].strftime("%Y-%m-%d"), "WIN", pnl, e
 
-  return None
+  return None, None, None, None, -1
 
 
-def backtest_master_candle_after_choch(symbol):
+def backtest_lowvol_retest_choch_poc(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -221,68 +222,118 @@ def backtest_master_candle_after_choch(symbol):
     if df_w.index.tz is not None:
       df_w.index = df_w.index.tz_localize(None)
 
-    min_bars = MC_LOOKBACK + MAX_WAIT_BARS + 5
+    min_bars = LOOKBACK_20D + RETEST_SEARCH_DAYS + 6
     if len(df_d) < min_bars or len(df_w) < (WK_SWING_LEFT + WK_SWING_RIGHT + 3):
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
-    df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=20).mean()
+    df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
+    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=LOOKBACK_20D).mean()
 
+    opens = df_d["Open"].values.astype(float)
     highs = df_d["High"].values.astype(float)
     lows = df_d["Low"].values.astype(float)
+    closes = df_d["Close"].values.astype(float)
+    vols = df_d["Volume"].values.astype(float)
     avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
+    avg_vol = df_d["Avg_Vol_20D"].values.astype(float)
     dates = df_d.index
 
     last_exit_idx = -1
-    m = MC_LOOKBACK
-    while m < len(df_d) - 2:
-      if m <= last_exit_idx:
-        m += 1
+    k = LOOKBACK_20D
+
+    while k < len(df_d) - 3:
+      if k <= last_exit_idx:
+        k += 1
         continue
 
-      d_avg_to = float(avg_to[m])
+      d_avg_to = float(avg_to[k])
       if np.isnan(d_avg_to) or d_avg_to < MIN_TURNOVER:
-        m += 1
+        k += 1
         continue
 
-      choch_ok, choch_lvl, choch_wk_dt = step1_weekly_bullish_choch_3lr(
-          df_w, dates[m]
-      )
-      if not choch_ok or dates[m] < choch_wk_dt:
-        m += 1
+      choch_lvl, choch_wk_dt = get_weekly_choch_level(df_w, dates[k])
+      if choch_lvl is None or dates[k] < choch_wk_dt:
+        k += 1
         continue
 
-      if not is_master_candle(highs, lows, m, MC_LOOKBACK):
-        m += 1
+      # 1. Daily close break above Weekly CHoCH level
+      if not (closes[k - 1] <= choch_lvl and closes[k] > choch_lvl):
+        k += 1
         continue
 
-      mc_high = float(highs[m])
-      mc_low = float(lows[m])
-      mc_dt = dates[m].strftime("%Y-%m-%d")
+      choch_poc = compute_choch_zone_poc(highs, lows, vols, k, choch_lvl)
+      if choch_poc is None or choch_poc <= 0:
+        k += 1
+        continue
 
-      outcome = simulate_mc_trade(highs, lows, dates, m, mc_high, mc_low)
-      if outcome is not None:
-        entry_dt, exit_dt, e_px, s_px, t_px, res, pnl, ex_idx = outcome
-        last_exit_idx = ex_idx
-        rows.append([
-            sym_clean,
-            entry_dt[:4],
-            choch_lvl,
-            choch_wk_dt.strftime("%Y-%m-%d"),
-            mc_dt,
-            round(mc_high, 2),
-            round(mc_low, 2),
-            entry_dt,
-            exit_dt,
-            e_px,
-            s_px,
-            t_px,
-            res,
-            pnl,
-        ])
-        m = ex_idx + 1
-      else:
-        m += 1
+      break_dt_str = dates[k].strftime("%Y-%m-%d")
+      trade_found = False
+      retest_limit = min(len(df_d) - 2, k + 1 + RETEST_SEARCH_DAYS)
+
+      # 2. Low-volume retest down to CHoCH PoC + bullish candle
+      for r in range(k + 1, retest_limit):
+        if r <= last_exit_idx:
+          continue
+        r_avg_to = float(avg_to[r])
+        r_avg_vol = float(avg_vol[r])
+        if np.isnan(r_avg_to) or r_avg_to < MIN_TURNOVER:
+          continue
+        if np.isnan(r_avg_vol) or r_avg_vol <= 0:
+          continue
+
+        r_low = float(lows[r])
+        r_high = float(highs[r])
+        r_open = float(opens[r])
+        r_close = float(closes[r])
+        r_vol = float(vols[r])
+
+        reached_poc = (r_low <= choch_poc * (1.0 + RETEST_POC_BAND)) and (
+            r_high >= choch_poc * (1.0 - RETEST_POC_BAND)
+        )
+        low_vol = r_vol < r_avg_vol
+        bullish_candle = r_close > r_open
+
+        if not (reached_poc and low_vol and bullish_candle):
+          continue
+
+        retest_low = float(np.min(lows[k : r + 1]))
+        sl_price = round(min(r_low, retest_low, choch_poc * 0.985), 2)
+        if sl_price >= choch_poc:
+          sl_price = round(choch_poc * 0.98, 2)
+
+        risk_pts = choch_poc - sl_price
+        if risk_pts <= 0 or (risk_pts / choch_poc) > 0.08:
+          continue
+
+        tp_price = round(choch_poc + (RR_RATIO * risk_pts), 2)
+        entry_dt, exit_dt, res, pnl, ex_idx = simulate_poc_entry_and_exit(
+            highs, lows, dates, r, choch_poc, sl_price, tp_price
+        )
+        if res is not None:
+          last_exit_idx = ex_idx
+          vol_ratio = round(r_vol / r_avg_vol, 2)
+          rows.append([
+              sym_clean,
+              entry_dt[:4],
+              choch_lvl,
+              choch_poc,
+              break_dt_str,
+              dates[r].strftime("%Y-%m-%d"),
+              vol_ratio,
+              entry_dt,
+              exit_dt,
+              sl_price,
+              tp_price,
+              res,
+              pnl,
+          ])
+          k = ex_idx + 1
+          trade_found = True
+          break
+
+      if not trade_found:
+        k += 1
 
     return rows
   except Exception:
@@ -294,20 +345,19 @@ def backtest_master_candle_after_choch(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_master_candle_after_choch(sym))
+  all_rows.extend(backtest_lowvol_retest_choch_poc(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
       "Wk_CHoCH_Lvl",
-      "Wk_Break_Date",
-      "MC_Date",
-      "MC_High",
-      "MC_Low",
+      "CHoCH_PoC_Entry",
+      "Daily_Break_Date",
+      "Retest_Bull_Date",
+      "Retest_Vol_vs_20D",
       "Entry_Date",
       "Exit_Date",
-      "Entry_Price",
       "SL_Price",
       "TP_Price",
       "Result",
@@ -323,7 +373,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" WK CHoCH (3L/3R) -> MASTER CANDLE (LOW INTACT -> HIGH ENTRY)")
+  print(" WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO CHoCH PoC + BULLISH")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -347,11 +397,11 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 15)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 14)
     )
     ws.clear()
     ws.append_row([
-        "WK CHoCH (3L/3R) -> MASTER CANDLE (LOW INTACT -> HIGH ENTRY) |"
+        "WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO CHoCH PoC + BULLISH |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
