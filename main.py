@@ -11,19 +11,20 @@ IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 POC_BINS = 16
 CHOCH_ZONE_PCT = 0.020      # ±2.0% around CHoCH level to find CHoCH PoC
-RETEST_POC_BAND = 0.015     # Within ±1.5% of CHoCH PoC during retest
+RETEST_POC_BAND = 0.008     # Tightened: within ±0.8% of CHoCH PoC during retest
+LOW_VOL_FACTOR = 0.75       # Tightened: retest volume < 75% of 20D average volume
 RETEST_SEARCH_DAYS = 20
 ENTRY_WAIT_DAYS = 5
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
-MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
+MIN_TURNOVER = 60_000_000  # Tightened: ₹6 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_BREAK_LOWVOL_RETEST_CHOCH_POC_BT"
+TAB_NAME = "WK_CHOCH3_RETEST_POC_TIGHT_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO"
-    " CHoCH PoC + BULLISH CANDLE ==="
+    "=== CTD_SNIPER BACKTEST (TIGHTENED): WK CHoCH -> DAILY BREAK ->"
+    " <0.75x VOL RETEST TO ±0.8% PoC + BULLISH ==="
 )
 
 # -------------------------------------------------------------
@@ -118,12 +119,15 @@ def get_weekly_choch_level(
 
 
 def compute_choch_zone_poc(
-    highs, lows, vols, end_idx, choch_lvl, lookback=60, zone_pct=CHOCH_ZONE_PCT, bins=POC_BINS
+    highs,
+    lows,
+    vols,
+    end_idx,
+    choch_lvl,
+    lookback=60,
+    zone_pct=CHOCH_ZONE_PCT,
+    bins=POC_BINS,
 ):
-  """
-    Computes the Point of Control specifically around `choch_lvl` (±`zone_pct`)
-    using volume from prior daily sessions up to `end_idx`.
-    """
   start_idx = max(0, end_idx - lookback)
   zone_low = choch_lvl * (1.0 - zone_pct)
   zone_high = choch_lvl * (1.0 + zone_pct)
@@ -154,7 +158,14 @@ def compute_choch_zone_poc(
 
 
 def simulate_poc_entry_and_exit(
-    highs, lows, dates, sig_idx, entry_price, sl_price, tp_price, wait_days=ENTRY_WAIT_DAYS
+    highs,
+    lows,
+    dates,
+    sig_idx,
+    entry_price,
+    sl_price,
+    tp_price,
+    wait_days=ENTRY_WAIT_DAYS,
 ):
   n = len(highs)
   max_wait = min(n, sig_idx + 1 + wait_days)
@@ -183,7 +194,7 @@ def simulate_poc_entry_and_exit(
   return None, None, None, None, -1
 
 
-def backtest_lowvol_retest_choch_poc(symbol):
+def backtest_tight_retest_choch_poc(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -271,7 +282,7 @@ def backtest_lowvol_retest_choch_poc(symbol):
       trade_found = False
       retest_limit = min(len(df_d) - 2, k + 1 + RETEST_SEARCH_DAYS)
 
-      # 2. Low-volume retest down to CHoCH PoC + bullish candle
+      # 2. Tight low-volume retest to CHoCH PoC + bullish candle
       for r in range(k + 1, retest_limit):
         if r <= last_exit_idx:
           continue
@@ -291,10 +302,10 @@ def backtest_lowvol_retest_choch_poc(symbol):
         reached_poc = (r_low <= choch_poc * (1.0 + RETEST_POC_BAND)) and (
             r_high >= choch_poc * (1.0 - RETEST_POC_BAND)
         )
-        low_vol = r_vol < r_avg_vol
+        strict_low_vol = r_vol < (LOW_VOL_FACTOR * r_avg_vol)
         bullish_candle = r_close > r_open
 
-        if not (reached_poc and low_vol and bullish_candle):
+        if not (reached_poc and strict_low_vol and bullish_candle):
           continue
 
         retest_low = float(np.min(lows[k : r + 1]))
@@ -345,7 +356,7 @@ def backtest_lowvol_retest_choch_poc(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_lowvol_retest_choch_poc(sym))
+  all_rows.extend(backtest_tight_retest_choch_poc(sym))
 
 if all_rows:
   cols = [
@@ -373,7 +384,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO CHoCH PoC + BULLISH")
+  print(" TIGHTENED: WK CHoCH -> DAILY BREAK -> <0.75x VOL RETEST TO ±0.8% PoC")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -401,8 +412,8 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "WK CHoCH -> DAILY BREAK -> LOW-VOL RETEST TO CHoCH PoC + BULLISH |"
-        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "TIGHTENED: WK CHoCH -> DAILY BREAK -> <0.75x VOL RETEST TO ±0.8%"
+        f" PoC | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
