@@ -12,19 +12,17 @@ FAST_EMA = 10
 SLOW_EMA = 20
 LOOKBACK_10D = 10
 CONS_LOOKBACK = 5
-MAX_EMA_DIST_PCT = 0.030  # Within 3.0% of 20-EMA during consolidation
+MAX_EMA_DIST_PCT = 0.030  # 20-EMA consolidation band (3.0%)
+MAX_APPROACH_GAP_PCT = 0.015  # 10-EMA within 1.5% below 20-EMA, curving up to cross
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
 MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 
-TAB_1 = "CHOCH_EMA20_CONS_10D_INTACT"
-TAB_2 = "CHOCH_10GT20_CONS_10D_INTACT"
-TAB_3 = "CHOCH_CONS_10D_INTACT_EMA10_CURVE"
+TAB_1 = "WK_CHOCH3_STOCKS"
+TAB_2 = "CHOCH_CONS_10GT20_10D_INTACT"
+TAB_3 = "CHOCH_CONS_10CURVE_TO_20_10D_INTACT"
 
-print(
-    "=== CTD_SNIPER LIVE SCANNER: 3 SHEETS (10D HIGH INTACT + EMA10 CURVE +"
-    " HYPERLINK) ==="
-)
+print("=== CTD_SNIPER LIVE SCANNER: 3 SHEETS + CLICKABLE CHARTS ===")
 
 # -------------------------------------------------------------
 # 1. GOOGLE SHEETS CONNECTION & STOCK-ONLY WATCHLIST LOAD
@@ -81,9 +79,9 @@ except Exception as e:
   STOCKS = []
 
 
-def tv_hyperlink_formula(sym_clean: str) -> str:
+def tv_hyperlink(sym_clean: str) -> str:
   url = f"https://in.tradingview.com/chart/?symbol=NSE%3A{sym_clean}"
-  return f'=HYPERLINK("{url}", "TV Chart")'
+  return f'=HYPERLINK("{url}", "{sym_clean} Chart")'
 
 
 def get_confirmed_weekly_choch_3lr(
@@ -151,36 +149,35 @@ def is_ema20_consolidating_latest(
   return True
 
 
-def is_ema10_curving_toward_ema20(ema10s, ema20s):
+def is_ema10_below_curving_to_ema20(
+    ema10s, ema20s, max_gap_pct=MAX_APPROACH_GAP_PCT
+):
   """
-    Checks that 10-EMA is curving toward 20-EMA (and NOT falling away from it):
-    - If 10-EMA is below 20-EMA: 10-EMA must be turning/moving up (ema10[-1] >= ema10[-2]
-      and ema10[-1] > ema10[-3] or rising toward 20-EMA).
-    - If 10-EMA is already above 20-EMA: 10-EMA must not be curving downward away
-      (ema10[-1] >= ema10[-2] * 0.998).
+    10-EMA is below 20-EMA, curving upward toward 20-EMA to cross,
+    and already very close to 20-EMA (within `max_gap_pct`).
     """
   if len(ema10s) < 3 or len(ema20s) < 3:
     return False
 
-  e10_now, e10_prev1, e10_prev2 = (
+  e10_0, e10_1, e10_2 = (
       float(ema10s[-1]),
       float(ema10s[-2]),
       float(ema10s[-3]),
   )
-  e20_now = float(ema20s[-1])
+  e20_0 = float(ema20s[-1])
 
-  if any(np.isnan(x) for x in (e10_now, e10_prev1, e10_prev2, e20_now)):
+  if any(np.isnan(x) or x <= 0 for x in (e10_0, e10_1, e10_2, e20_0)):
     return False
 
-  # 10-EMA is below 20-EMA -> must curve upward toward 20-EMA
-  if e10_now < e20_now:
-    return (e10_now > e10_prev1) and (e10_prev1 >= e10_prev2 * 0.995)
+  # Must currently be below 20-EMA, close enough to cross, and curving upward
+  below_20 = e10_0 < e20_0
+  close_to_20 = ((e20_0 - e10_0) / e20_0) <= max_gap_pct
+  curving_up = (e10_0 > e10_1) and (e10_1 >= e10_2 * 0.998)
 
-  # 10-EMA is at/above 20-EMA -> must not curve downward away
-  return e10_now >= e10_prev1 * 0.998
+  return below_20 and close_to_20 and curving_up
 
 
-def scan_stock_live(symbol):
+def scan_stock(symbol):
   r1, r2, r3 = None, None, None
 
   try:
@@ -256,11 +253,26 @@ def scan_stock_live(symbol):
     if not choch_ok:
       return r1, r2, r3
 
-    # 2. 20-EMA consolidation over latest `CONS_LOOKBACK` sessions
+    link = tv_hyperlink(sym_clean)
+    to_cr = round(avg_to_now / 10_000_000, 2)
+
+    # Sheet 1: Confirmed Weekly CHoCH done
+    r1 = [
+        sym_clean,
+        choch_lvl,
+        choch_wk_dt.strftime("%Y-%m-%d"),
+        round(latest_close, 2),
+        round(e10_now, 2),
+        round(e20_now, 2),
+        to_cr,
+        latest_dt.strftime("%Y-%m-%d"),
+        link,
+    ]
+
+    # Common filter for Sheets 2 & 3: 20-EMA consolidation + 10D high intact
     if not is_ema20_consolidating_latest(closes, ema20s):
       return r1, r2, r3
 
-    # 3. 10-Day High Intact (prior 10 sessions high not yet broken by latest high)
     prev_10d_highs = highs[-(LOOKBACK_10D + 1) : -1]
     if len(prev_10d_highs) < LOOKBACK_10D:
       return r1, r2, r3
@@ -274,43 +286,40 @@ def scan_stock_live(symbol):
     if sl_price >= entry_10d_high:
       sl_price = round(entry_10d_high * 0.98, 2)
 
-    gap_pct = round(((entry_10d_high - latest_close) / latest_close) * 100.0, 2)
-    ema10_slope = round(e10_now - float(ema10s[-2]), 2)
-    link_cell = tv_hyperlink_formula(sym_clean)
+    gap_to_10d_pct = round(
+        ((entry_10d_high - latest_close) / latest_close) * 100.0, 2
+    )
+    ema10_to_20_gap_pct = round(((e20_now - e10_now) / e20_now) * 100.0, 2)
 
-    common_row = [
+    setup_row = [
         sym_clean,
         entry_10d_high,
         round(latest_close, 2),
-        gap_pct,
+        gap_to_10d_pct,
         sl_price,
         choch_lvl,
-        choch_wk_dt.strftime("%Y-%m-%d"),
         round(e10_now, 2),
         round(e20_now, 2),
-        ema10_slope,
-        round(avg_to_now / 10_000_000, 2),
+        ema10_to_20_gap_pct,
+        to_cr,
         latest_dt.strftime("%Y-%m-%d"),
-        link_cell,
+        link,
     ]
 
-    # Sheet 1: CHoCH + 20-EMA consolidate + 10D high intact
-    r1 = common_row
-
-    # Sheet 2: CHoCH + 10-EMA > 20-EMA + 20-EMA consolidate + 10D high intact
+    # Sheet 2: CHoCH + 20-EMA consolidate + 10-EMA > 20-EMA + 10D high intact
     if e10_now > e20_now:
-      r2 = common_row
+      r2 = setup_row
 
-    # Sheet 3: CHoCH + 20-EMA consolidate + 10D high intact + 10-EMA curving toward 20-EMA
-    if is_ema10_curving_toward_ema20(ema10s, ema20s):
-      r3 = common_row
+    # Sheet 3: CHoCH + 20-EMA consolidate + 10-EMA below 20-EMA curving up close to cross + 10D high intact
+    if is_ema10_below_curving_to_ema20(ema10s, ema20s):
+      r3 = setup_row
 
     return r1, r2, r3
   except Exception:
     return r1, r2, r3
 
 
-def write_sheet_with_links(spreadsheet, tab_name, banner, headers, rows):
+def write_tab(spreadsheet, tab_name, banner, headers, rows):
   try:
     titles = [ws.title for ws in spreadsheet.worksheets()]
     if tab_name in titles:
@@ -332,60 +341,67 @@ def write_sheet_with_links(spreadsheet, tab_name, banner, headers, rows):
 
 
 # -------------------------------------------------------------
-# 2. RUN SCAN & UPDATE ALL 3 SHEETS
+# 2. RUN SCAN & UPDATE ALL 3 TABS
 # -------------------------------------------------------------
-s1_rows, s2_rows, s3_rows = [], [], []
+s1, s2, s3 = [], [], []
 
 for sym in STOCKS:
-  row1, row2, row3 = scan_stock_live(sym)
-  if row1:
-    s1_rows.append(row1)
-  if row2:
-    s2_rows.append(row2)
-  if row3:
-    s3_rows.append(row3)
+  a, b, c = scan_stock(sym)
+  if a:
+    s1.append(a)
+  if b:
+    s2.append(b)
+  if c:
+    s3.append(c)
 
-# Sort closest to 10D high breakout first
-s1_rows.sort(key=lambda x: x[3])
-s2_rows.sort(key=lambda x: x[3])
-s3_rows.sort(key=lambda x: x[3])
+s2.sort(key=lambda x: x[3])
+s3.sort(key=lambda x: x[8])  # Closest 10-EMA to 20-EMA first
 
-headers = [
+write_tab(
+    sh,
+    TAB_1,
+    "1) WEEKLY BULLISH CHoCH (3L/3R) CONFIRMED",
+    [
+        "Symbol",
+        "Weekly CHoCH Level",
+        "Weekly Break Date",
+        "Latest Close",
+        "EMA 10",
+        "EMA 20",
+        "20D Avg TO (₹ Cr)",
+        "As Of Date",
+        "Chart",
+    ],
+    s1,
+)
+
+setup_headers = [
     "Symbol",
     "Entry (10D High)",
     "Latest Close",
-    "Gap To Entry %",
+    "Gap To 10D High %",
     "SL Price",
     "Weekly CHoCH Level",
-    "Weekly Break Date",
     "EMA 10",
     "EMA 20",
-    "EMA 10 Slope",
+    "EMA10-EMA20 Gap %",
     "20D Avg TO (₹ Cr)",
     "As Of Date",
     "Chart",
 ]
 
-write_sheet_with_links(
-    sh,
-    TAB_1,
-    "1) WK CHoCH + 20EMA CONS + 10D HIGH INTACT",
-    headers,
-    s1_rows,
-)
-
-write_sheet_with_links(
+write_tab(
     sh,
     TAB_2,
-    "2) WK CHoCH + 10EMA > 20EMA + 20EMA CONS + 10D HIGH INTACT",
-    headers,
-    s2_rows,
+    "2) WK CHoCH + 20EMA CONS + 10EMA > 20EMA + 10D HIGH INTACT",
+    setup_headers,
+    s2,
 )
 
-write_sheet_with_links(
+write_tab(
     sh,
     TAB_3,
-    "3) WK CHoCH + 20EMA CONS + 10D HIGH INTACT + 10EMA CURVING TO 20EMA",
-    headers,
-    s3_rows,
+    "3) WK CHoCH + 20EMA CONS + 10EMA CURVING UP TO 20EMA + 10D HIGH INTACT",
+    setup_headers,
+    s3,
 )
