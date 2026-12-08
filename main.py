@@ -9,20 +9,24 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-RETEST_ZONE_LOW = 0.015     # Retest wick/dip up to 1.5% below CHoCH level
-RETEST_ZONE_HIGH = 0.015    # Retest up to 1.5% above CHoCH level
+POC_BINS = 16
+CHOCH_ZONE_PCT = 0.020       # ±2.0% around CHoCH level to compute CHoCH PoC
+BREAK_VOL_MULT = 1.5         # High-volume CHoCH breakout: >= 1.5x 20D avg volume
+RETEST_POC_BAND = 0.015      # Retest within ±1.5% of CHoCH PoC
 RETEST_SEARCH_DAYS = 20
 ENTRY_WAIT_DAYS = 5
+MAX_GAP_ABOVE_ENTRY = 0.005  # Live feel: skip if next open > PoC by >0.5% (no gap chase)
+SLIPPAGE_PCT = 0.0015        # Live feel: 0.15% conservative execution slippage
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
-MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
+MIN_TURNOVER = 40_000_000   # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_BREAK_RETEST_CLOSE_ABOVE_RHIGH_BT"
+TAB_NAME = "WK_CHOCH3_HIVOL_BREAK_RETEST_POC_LIVE_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: WK CHoCH -> DAILY CLOSE ABOVE LH -> RETEST &"
-    " CLOSE > CHoCH -> ENTRY ON RETEST HIGH CROSS ==="
+    "=== CTD_SNIPER LIVE-FEEL BACKTEST: HIGH-VOL WK CHoCH BREAK -> LOW-VOL"
+    " RETEST TO CHoCH PoC ==="
 )
 
 # -------------------------------------------------------------
@@ -116,49 +120,117 @@ def get_weekly_choch_level(
   return round(last_h, 2), last_dt
 
 
-def simulate_rhigh_entry_and_exit(
+def compute_choch_zone_poc(
+    highs,
+    lows,
+    vols,
+    end_idx,
+    choch_lvl,
+    lookback=60,
+    zone_pct=CHOCH_ZONE_PCT,
+    bins=POC_BINS,
+):
+  start_idx = max(0, end_idx - lookback)
+  zone_low = choch_lvl * (1.0 - zone_pct)
+  zone_high = choch_lvl * (1.0 + zone_pct)
+
+  bin_edges = np.linspace(zone_low, zone_high, bins + 1)
+  bin_vols = np.zeros(bins, dtype=float)
+
+  for i in range(start_idx, end_idx + 1):
+    h_val = float(highs[i])
+    l_val = float(lows[i])
+    v_val = float(vols[i])
+    if np.isnan(v_val) or v_val <= 0 or h_val < zone_low or l_val > zone_high:
+      continue
+
+    c_range = max(1e-6, h_val - l_val)
+    for b in range(bins):
+      b_l, b_h = bin_edges[b], bin_edges[b + 1]
+      overlap = max(0.0, min(h_val, b_h) - max(l_val, b_l))
+      if overlap > 0:
+        bin_vols[b] += v_val * (overlap / c_range)
+
+  if float(np.max(bin_vols)) <= 0:
+    return round(float(choch_lvl), 2)
+
+  best_b = int(np.argmax(bin_vols))
+  poc_val = 0.5 * (bin_edges[best_b] + bin_edges[best_b + 1])
+  return round(float(poc_val), 2)
+
+
+def simulate_live_feel_poc_trade(
+    opens,
     highs,
     lows,
     dates,
-    r_idx,
-    r_high,
+    sig_idx,
+    raw_entry_price,
     sl_price,
     tp_price,
     wait_days=ENTRY_WAIT_DAYS,
 ):
   """
-    Waits up to `wait_days` after retest candle `r_idx` for price to cross `r_high`.
-    If `low <= sl_price` before `r_high` is crossed, setup is invalidated.
-    Once `high >= r_high`, enters at `r_high` and simulates 1:2 RR exit.
+    Live-feel execution around CHoCH PoC:
+    - No gap-up chasing if next session opens >0.5% above CHoCH PoC.
+    - Same-day SL check on the entry day itself.
+    - Conservative 0.15% slippage on entry and exit.
     """
   n = len(highs)
-  max_wait = min(n, r_idx + 1 + wait_days)
+  max_wait = min(n, sig_idx + 1 + wait_days)
   entry_k = None
+  fill_price = None
 
-  for m in range(r_idx + 1, max_wait):
-    if float(lows[m]) <= sl_price:
-      return None, None, None, None, -1
-    if float(highs[m]) >= r_high:
+  for m in range(sig_idx + 1, max_wait):
+    m_open = float(opens[m])
+    m_high = float(highs[m])
+    m_low = float(lows[m])
+
+    # Do not chase gap-ups above CHoCH PoC
+    if m_open > raw_entry_price * (1.0 + MAX_GAP_ABOVE_ENTRY):
+      return None
+
+    # Pre-entry SL invalidation
+    if m_open <= sl_price:
+      return None
+
+    if m_high >= raw_entry_price:
       entry_k = m
+      trigger_px = max(raw_entry_price, m_open)
+      fill_price = round(trigger_px * (1.0 + SLIPPAGE_PCT), 2)
       break
 
-  if entry_k is None:
-    return None, None, None, None, -1
+  if entry_k is None or fill_price is None:
+    return None
+
+  effective_sl = round(sl_price * (1.0 - SLIPPAGE_PCT), 2)
+  effective_tp = round(tp_price * (1.0 - SLIPPAGE_PCT), 2)
+  if effective_sl >= fill_price or effective_tp <= fill_price:
+    return None
 
   entry_dt = dates[entry_k].strftime("%Y-%m-%d")
 
+  # Same-day SL check on entry candle
+  if float(lows[entry_k]) <= effective_sl:
+    pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+    return entry_dt, entry_dt, fill_price, "LOSS", pnl, entry_k
+
   for e in range(entry_k + 1, n):
-    if float(lows[e]) <= sl_price:
-      pnl = round(((sl_price - r_high) / r_high) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), "LOSS", pnl, e
-    if float(highs[e]) >= tp_price:
-      pnl = round(((tp_price - r_high) / r_high) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), "WIN", pnl, e
+    e_low = float(lows[e])
+    e_high = float(highs[e])
 
-  return None, None, None, None, -1
+    if e_low <= effective_sl:
+      pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+      return entry_dt, dates[e].strftime("%Y-%m-%d"), fill_price, "LOSS", pnl, e
+
+    if e_high >= effective_tp:
+      pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
+      return entry_dt, dates[e].strftime("%Y-%m-%d"), fill_price, "WIN", pnl, e
+
+  return None
 
 
-def backtest_retest_close_above_rhigh(symbol):
+def backtest_hivol_break_retest_poc_live(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -203,11 +275,15 @@ def backtest_retest_close_above_rhigh(symbol):
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
+    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=LOOKBACK_20D).mean()
 
+    opens = df_d["Open"].values.astype(float)
     highs = df_d["High"].values.astype(float)
     lows = df_d["Low"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
+    vols = df_d["Volume"].values.astype(float)
     avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
+    avg_vol = df_d["Avg_Vol_20D"].values.astype(float)
     dates = df_d.index
 
     last_exit_idx = -1
@@ -219,7 +295,13 @@ def backtest_retest_close_above_rhigh(symbol):
         continue
 
       d_avg_to = float(avg_to[k])
-      if np.isnan(d_avg_to) or d_avg_to < MIN_TURNOVER:
+      d_avg_vol = float(avg_vol[k])
+      if (
+          np.isnan(d_avg_to)
+          or d_avg_to < MIN_TURNOVER
+          or np.isnan(d_avg_vol)
+          or d_avg_vol <= 0
+      ):
         k += 1
         continue
 
@@ -228,60 +310,80 @@ def backtest_retest_close_above_rhigh(symbol):
         k += 1
         continue
 
-      # 1. Daily close above CHoCH / LH level
-      if not (closes[k - 1] <= choch_lvl and closes[k] > choch_lvl):
+      # 1. Daily close break above Weekly CHoCH level WITH HIGH VOLUME (>= 1.5x 20D avg)
+      is_daily_break = (closes[k - 1] <= choch_lvl) and (closes[k] > choch_lvl)
+      is_high_vol_break = float(vols[k]) >= (BREAK_VOL_MULT * d_avg_vol)
+      if not (is_daily_break and is_high_vol_break):
+        k += 1
+        continue
+
+      choch_poc = compute_choch_zone_poc(highs, lows, vols, k, choch_lvl)
+      if choch_poc is None or choch_poc <= 0:
         k += 1
         continue
 
       break_dt_str = dates[k].strftime("%Y-%m-%d")
+      break_vol_ratio = round(float(vols[k]) / d_avg_vol, 2)
       trade_found = False
       retest_limit = min(len(df_d) - 2, k + 1 + RETEST_SEARCH_DAYS)
 
-      # 2. Price retests near CHoCH level and closes back above CHoCH price
+      # 2. Low-volume retest to CHoCH PoC + bullish candle
       for r in range(k + 1, retest_limit):
         if r <= last_exit_idx:
           continue
         r_avg_to = float(avg_to[r])
-        if np.isnan(r_avg_to) or r_avg_to < MIN_TURNOVER:
+        r_avg_vol = float(avg_vol[r])
+        if (
+            np.isnan(r_avg_to)
+            or r_avg_to < MIN_TURNOVER
+            or np.isnan(r_avg_vol)
+            or r_avg_vol <= 0
+        ):
           continue
 
         r_low = float(lows[r])
         r_high = float(highs[r])
+        r_open = float(opens[r])
         r_close = float(closes[r])
+        r_vol = float(vols[r])
 
-        retest_touched = (r_low <= choch_lvl * (1.0 + RETEST_ZONE_HIGH)) and (
-            r_high >= choch_lvl * (1.0 - RETEST_ZONE_LOW)
+        reached_poc = (r_low <= choch_poc * (1.0 + RETEST_POC_BAND)) and (
+            r_high >= choch_poc * (1.0 - RETEST_POC_BAND)
         )
-        closed_above_choch = r_close > choch_lvl
+        low_vol_retest = r_vol < r_avg_vol
+        bullish_candle = r_close > r_open
 
-        if not (retest_touched and closed_above_choch):
+        if not (reached_poc and low_vol_retest and bullish_candle):
           continue
 
-        entry_price = round(r_high, 2)
         retest_low = float(np.min(lows[k : r + 1]))
-        sl_price = round(min(r_low, retest_low), 2)
-        if sl_price >= entry_price:
-          sl_price = round(entry_price * 0.98, 2)
+        sl_price = round(min(r_low, retest_low, choch_poc * 0.985), 2)
+        if sl_price >= choch_poc:
+          sl_price = round(choch_poc * 0.98, 2)
 
-        risk_pts = entry_price - sl_price
-        if risk_pts <= 0 or (risk_pts / entry_price) > 0.08:
+        risk_pts = choch_poc - sl_price
+        if risk_pts <= 0 or (risk_pts / choch_poc) > 0.08:
           continue
 
-        tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
+        tp_price = round(choch_poc + (RR_RATIO * risk_pts), 2)
 
-        entry_dt, exit_dt, res, pnl, ex_idx = simulate_rhigh_entry_and_exit(
-            highs, lows, dates, r, entry_price, sl_price, tp_price
+        outcome = simulate_live_feel_poc_trade(
+            opens, highs, lows, dates, r, choch_poc, sl_price, tp_price
         )
-        if res is not None:
+        if outcome is not None:
+          entry_dt, exit_dt, fill_px, res, pnl, ex_idx = outcome
           last_exit_idx = ex_idx
+          retest_vol_ratio = round(r_vol / r_avg_vol, 2)
           rows.append([
               sym_clean,
               entry_dt[:4],
               choch_lvl,
+              choch_poc,
+              fill_px,
               break_dt_str,
+              break_vol_ratio,
               dates[r].strftime("%Y-%m-%d"),
-              round(r_close, 2),
-              entry_price,
+              retest_vol_ratio,
               entry_dt,
               exit_dt,
               sl_price,
@@ -302,21 +404,23 @@ def backtest_retest_close_above_rhigh(symbol):
 
 
 # -------------------------------------------------------------
-# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN LIVE-FEEL BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_retest_close_above_rhigh(sym))
+  all_rows.extend(backtest_hivol_break_retest_poc_live(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
       "Wk_CHoCH_Lvl",
+      "Planned_CHoCH_PoC",
+      "Fill_Entry",
       "Daily_Break_Date",
-      "Retest_Date",
-      "Retest_Close",
-      "Entry_Retest_High",
+      "Break_Vol_vs_20D",
+      "Retest_Bull_Date",
+      "Retest_Vol_vs_20D",
       "Entry_Date",
       "Exit_Date",
       "SL_Price",
@@ -335,8 +439,7 @@ if all_rows:
 
   print("\n===========================================================")
   print(
-      " WK CHoCH -> DAILY CLOSE > LH -> RETEST & CLOSE > CHoCH -> ENTRY @"
-      " RETEST HIGH"
+      " LIVE-FEEL: HIGH-VOL WK CHoCH BREAK -> LOW-VOL RETEST TO CHoCH PoC"
   )
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
@@ -361,18 +464,17 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 14)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 16)
     )
     ws.clear()
     ws.append_row([
-        "WK CHoCH -> DAILY CLOSE > LH -> RETEST & CLOSE > CHoCH -> ENTRY @"
-        f" RETEST HIGH | {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "LIVE-FEEL: HIGH-VOL WK CHoCH BREAK -> LOW-VOL RETEST TO CHoCH PoC |"
+        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved live-feel backtest log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
-    
