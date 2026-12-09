@@ -9,15 +9,20 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-MAX_RISK_PCT = 0.08
-MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
+MN_VOL_LOOKBACK = 12          # 12-month average volume baseline
+ULTRA_VOL_MULT = 2.0          # Ultra-high volume selling candle: >= 2.0x 12M avg volume
+MIN_HOLD_MONTHS_BEFORE_BD = 1 # At least 1 month holding before low breaks by close
+MAX_MONTHS_TO_BD = 12         # Max months to wait for low close breakdown
+MAX_MONTHS_TO_RECLAIM = 18    # Max months after breakdown to reclaim ultra-vol candle high
+MAX_RISK_PCT = 0.15           # Monthly swing setups have wider ranges; cap max risk at 15%
+MIN_TURNOVER = 40_000_000     # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "HHHL_BUY_LOW_PULLBACK_BT"
+TAB_NAME = "MN_ULTRAVOL_SELL_BREAK_RECLAIM_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: LOW -> LAST BUY LOW BREAK (VALID PULLBACK) ->"
-    " BREAK H1 (HH/HL CONFIRMED) -> NO BUY LOW BREAK = UP MOVE ==="
+    "=== CTD_SNIPER BACKTEST: MONTHLY ULTRA-VOL SELL CANDLE -> LOW/HIGH"
+    " CLOSE HOLD -> LOW CLOSE BREAK -> RECLAIM SELL HIGH ==="
 )
 
 # -------------------------------------------------------------
@@ -75,15 +80,18 @@ except Exception as e:
   STOCKS = []
 
 
-def find_last_buying_candle(opens, closes, start_i, end_i):
-  """Returns index of the last bullish candle (Close > Open) in [start_i : end_i + 1]."""
-  for j in range(end_i, max(-1, start_i - 1), -1):
-    if float(closes[j]) > float(opens[j]):
-      return j
-  return None
+def get_daily_turnover_on_or_before(df_d: pd.DataFrame, target_dt):
+  """Returns 20D average turnover on or before `target_dt` without look-ahead."""
+  if df_d is None or df_d.empty:
+    return None
+  sub = df_d[df_d.index <= target_dt]
+  if len(sub) < LOOKBACK_20D:
+    return None
+  val = float(sub["Avg_Turnover_20D"].iloc[-1])
+  return None if np.isnan(val) else val
 
 
-def backtest_hhhl_buy_low_pullback(symbol):
+def backtest_monthly_ultravol_sell_reclaim(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -91,201 +99,199 @@ def backtest_hhhl_buy_low_pullback(symbol):
 
     df_d = yf.download(
         ticker,
-        start="2015-01-01",
+        start="2014-01-01",
         interval="1d",
         auto_adjust=False,
         progress=False,
         threads=False,
     )
-    if df_d is None or df_d.empty:
+    df_m = yf.download(
+        ticker,
+        start="2014-01-01",
+        interval="1mo",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+    )
+
+    if df_d is None or df_d.empty or df_m is None or df_m.empty:
       return rows
 
     if isinstance(df_d.columns, pd.MultiIndex):
       df_d.columns = df_d.columns.get_level_values(0)
+    if isinstance(df_m.columns, pd.MultiIndex):
+      df_m.columns = df_m.columns.get_level_values(0)
 
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
+    df_m.dropna(
+        subset=["Open", "High", "Low", "Close", "Volume"], inplace=True
+    )
+
     if df_d.index.tz is not None:
       df_d.index = df_d.index.tz_localize(None)
+    if df_m.index.tz is not None:
+      df_m.index = df_m.index.tz_localize(None)
 
-    if len(df_d) < LOOKBACK_20D + 12:
+    if len(df_m) < MN_VOL_LOOKBACK + 5 or len(df_d) < LOOKBACK_20D + 10:
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
 
-    opens = df_d["Open"].values.astype(float)
-    highs = df_d["High"].values.astype(float)
-    lows = df_d["Low"].values.astype(float)
-    closes = df_d["Close"].values.astype(float)
-    avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
-    dates = df_d.index
+    df_m["Avg_Vol_12M"] = df_m["Volume"].rolling(window=MN_VOL_LOOKBACK).mean()
 
-    n = len(df_d)
-    last_exit_idx = -1
-    i = LOOKBACK_20D
+    m_opens = df_m["Open"].values.astype(float)
+    m_highs = df_m["High"].values.astype(float)
+    m_lows = df_m["Low"].values.astype(float)
+    m_closes = df_m["Close"].values.astype(float)
+    m_vols = df_m["Volume"].values.astype(float)
+    m_avg_vol = df_m["Avg_Vol_12M"].values.astype(float)
+    m_dates = df_m.index
 
-    while i < n - 6:
-      if i <= last_exit_idx:
-        i += 1
+    n_m = len(df_m)
+    last_exit_m_idx = -1
+    m_idx = MN_VOL_LOOKBACK
+
+    while m_idx < n_m - 3:
+      if m_idx <= last_exit_m_idx:
+        m_idx += 1
         continue
 
-      # Step 1: Pick a base/reference low L1 at index `i`
-      l1_val = float(lows[i])
-      if np.isnan(float(avg_to[i])) or float(avg_to[i]) < MIN_TURNOVER:
-        i += 1
+      # 1. Monthly selling candle (Close < Open) with ultra-high volume
+      is_sell_candle = float(m_closes[m_idx]) < float(m_opens[m_idx])
+      base_avg_vol = float(m_avg_vol[m_idx])
+      if not is_sell_candle or np.isnan(base_avg_vol) or base_avg_vol <= 0:
+        m_idx += 1
         continue
 
-      # Step 2: Move up to local high H1 within next 12 bars
-      h1_idx = None
-      h1_val = -1.0
-      for j in range(i + 1, min(n - 5, i + 13)):
-        if float(highs[j]) > h1_val:
-          h1_val = float(highs[j])
-          h1_idx = j
-
-      if h1_idx is None or h1_val <= l1_val:
-        i += 1
+      vol_mult = float(m_vols[m_idx]) / base_avg_vol
+      if vol_mult < ULTRA_VOL_MULT:
+        m_idx += 1
         continue
 
-      # Find last buying candle (Close > Open) leading into H1
-      b1_idx = find_last_buying_candle(opens, closes, i, h1_idx)
-      if b1_idx is None:
-        i += 1
+      sell_high = round(float(m_highs[m_idx]), 2)
+      sell_low = round(float(m_lows[m_idx]), 2)
+      if sell_high <= sell_low or sell_low <= 0:
+        m_idx += 1
         continue
 
-      b1_low = float(lows[b1_idx])
+      # 2. Scan subsequent months:
+      # - Before low breaks by close: low must NOT break by close (`close >= sell_low`),
+      #   AND high must NOT break by close (`close <= sell_high`).
+      # - Then low breaks by close at `bd_idx`.
+      bd_idx = None
+      pre_bd_ok = True
+      bd_limit = min(n_m - 2, m_idx + 1 + MAX_MONTHS_TO_BD)
 
-      # Step 3: Valid pullback requires breaking `b1_low` (last buying candle low)
-      valid_pullback_idx = None
-      for p in range(h1_idx + 1, min(n - 4, h1_idx + 11)):
-        if float(lows[p]) < b1_low:
-          valid_pullback_idx = p
+      for j in range(m_idx + 1, bd_limit):
+        j_close = float(m_closes[j])
+
+        # Low broke by close before minimum hold months
+        if j_close < sell_low:
+          if (j - m_idx) < MIN_HOLD_MONTHS_BEFORE_BD:
+            pre_bd_ok = False
+            break
+          bd_idx = j
           break
 
-      if valid_pullback_idx is None:
-        i += 1
-        continue
-
-      # Pullback low L2 (must stay higher than L1 to form an HL)
-      l2_slice = lows[valid_pullback_idx : min(n - 3, valid_pullback_idx + 6)]
-      if len(l2_slice) == 0:
-        i += 1
-        continue
-      l2_offset = int(np.argmin(l2_slice))
-      l2_idx = valid_pullback_idx + l2_offset
-      l2_val = float(lows[l2_idx])
-
-      if l2_val <= l1_val:
-        i += 1
-        continue
-
-      # Step 4: Break above H1 to confirm HH and HL structure
-      hh_conf_idx = None
-      for c in range(l2_idx + 1, min(n - 3, l2_idx + 15)):
-        if float(highs[c]) > h1_val:
-          hh_conf_idx = c
+        # Before low breaks, high must not be broken by close
+        if j_close > sell_high:
+          pre_bd_ok = False
           break
 
-      if hh_conf_idx is None:
-        i += 1
+      if not pre_bd_ok or bd_idx is None:
+        m_idx += 1
         continue
 
-      # Step 5: After HH/HL is confirmed, find buying candle `b2` where NO pullback breaks `b2_low`
-      # (i.e., last buying candle low is NOT broken -> should move upward)
-      trade_found = False
-      for b2 in range(hh_conf_idx, min(n - 3, hh_conf_idx + 6)):
-        if b2 <= last_exit_idx:
-          continue
-        if np.isnan(float(avg_to[b2])) or float(avg_to[b2]) < MIN_TURNOVER:
-          continue
-        if not (float(closes[b2]) > float(opens[b2])):
-          continue
+      # 3. After low breakdown (`bd_idx`), wait for price to turn back up and break `sell_high`
+      entry_m_idx = None
+      reclaim_limit = min(n_m - 1, bd_idx + 1 + MAX_MONTHS_TO_RECLAIM)
 
-        b2_low = float(lows[b2])
-        b2_high = float(highs[b2])
-
-        # Check subsequent bars: if `b2_low` is NOT broken before moving above `b2_high`, enter on `b2_high`
-        no_pullback_break = True
-        entry_k = None
-
-        for m in range(b2 + 1, min(n - 1, b2 + 7)):
-          if float(lows[m]) < b2_low:
-            no_pullback_break = False
-            break
-          if float(highs[m]) >= b2_high:
-            entry_k = m
-            break
-
-        if not no_pullback_break or entry_k is None:
-          continue
-
-        entry_price = round(b2_high, 2)
-        sl_price = round(max(l2_val, b2_low) * 0.997, 2)
-        if sl_price >= entry_price:
-          sl_price = round(b2_low * 0.995, 2)
-        if sl_price >= entry_price:
-          sl_price = round(entry_price * 0.98, 2)
-
-        risk_pts = entry_price - sl_price
-        if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
-          continue
-
-        tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
-        entry_dt = dates[entry_k].strftime("%Y-%m-%d")
-
-        exit_found = False
-        for e in range(entry_k + 1, n):
-          if float(lows[e]) <= sl_price:
-            pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-            rows.append([
-                sym_clean,
-                entry_dt[:4],
-                round(l1_val, 2),
-                round(h1_val, 2),
-                round(l2_val, 2),
-                dates[b2].strftime("%Y-%m-%d"),
-                entry_price,
-                entry_dt,
-                dates[e].strftime("%Y-%m-%d"),
-                sl_price,
-                tp_price,
-                "LOSS",
-                pnl,
-            ])
-            last_exit_idx = e
-            i = e + 1
-            trade_found = True
-            exit_found = True
-            break
-
-          if float(highs[e]) >= tp_price:
-            pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-            rows.append([
-                sym_clean,
-                entry_dt[:4],
-                round(l1_val, 2),
-                round(h1_val, 2),
-                round(l2_val, 2),
-                dates[b2].strftime("%Y-%m-%d"),
-                entry_price,
-                entry_dt,
-                dates[e].strftime("%Y-%m-%d"),
-                sl_price,
-                tp_price,
-                "WIN",
-                pnl,
-            ])
-            last_exit_idx = e
-            i = e + 1
-            trade_found = True
-            exit_found = True
-            break
-
-        if exit_found:
+      for r in range(bd_idx + 1, reclaim_limit):
+        if float(m_highs[r]) >= sell_high:
+          entry_m_idx = r
           break
 
-      if not trade_found:
-        i += 1
+      if entry_m_idx is None:
+        m_idx += 1
+        continue
+
+      entry_dt_obj = m_dates[entry_m_idx]
+      avg_to = get_daily_turnover_on_or_before(df_d, entry_dt_obj)
+      if avg_to is None or avg_to < MIN_TURNOVER:
+        m_idx += 1
+        continue
+
+      entry_price = sell_high
+      # Swing low between breakdown and entry month as structural SL reference
+      post_bd_low = float(np.min(m_lows[bd_idx : entry_m_idx + 1]))
+      sl_price = round(post_bd_low * 0.99, 2)
+      if sl_price >= entry_price:
+        sl_price = round(sell_low * 0.98, 2)
+
+      risk_pts = entry_price - sl_price
+      if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
+        m_idx += 1
+        continue
+
+      tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
+      entry_dt_str = entry_dt_obj.strftime("%Y-%m-%d")
+
+      # Check exit on entry month or subsequent monthly candles
+      trade_closed = False
+      for e in range(entry_m_idx, n_m):
+        e_low = float(m_lows[e])
+        e_high = float(m_highs[e])
+
+        # If entry happens on `entry_m_idx`, ensure we only count a low breach if not already broken prior
+        if e_low <= sl_price:
+          pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+          rows.append([
+              sym_clean,
+              entry_dt_str[:4],
+              m_dates[m_idx].strftime("%Y-%m-%d"),
+              round(vol_mult, 2),
+              sell_low,
+              sell_high,
+              m_dates[bd_idx].strftime("%Y-%m-%d"),
+              entry_price,
+              entry_dt_str,
+              m_dates[e].strftime("%Y-%m-%d"),
+              sl_price,
+              tp_price,
+              "LOSS",
+              pnl,
+          ])
+          last_exit_m_idx = e
+          m_idx = e + 1
+          trade_closed = True
+          break
+
+        if e_high >= tp_price:
+          pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+          rows.append([
+              sym_clean,
+              entry_dt_str[:4],
+              m_dates[m_idx].strftime("%Y-%m-%d"),
+              round(vol_mult, 2),
+              sell_low,
+              sell_high,
+              m_dates[bd_idx].strftime("%Y-%m-%d"),
+              entry_price,
+              entry_dt_str,
+              m_dates[e].strftime("%Y-%m-%d"),
+              sl_price,
+              tp_price,
+              "WIN",
+              pnl,
+          ])
+          last_exit_m_idx = e
+          m_idx = e + 1
+          trade_closed = True
+          break
+
+      if not trade_closed:
+        m_idx += 1
 
     return rows
   except Exception:
@@ -297,19 +303,20 @@ def backtest_hhhl_buy_low_pullback(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_hhhl_buy_low_pullback(sym))
+  all_rows.extend(backtest_monthly_ultravol_sell_reclaim(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
-      "Base_L1",
-      "Swing_H1",
-      "HL_L2",
-      "Buy2_Date",
-      "Entry_Buy2_High",
-      "Entry_Date",
-      "Exit_Date",
+      "Sell_Candle_Date",
+      "Vol_Mult_12M",
+      "Sell_Low",
+      "Sell_High",
+      "Low_Break_Month",
+      "Entry_Sell_High",
+      "Entry_Month",
+      "Exit_Month",
       "SL_Price",
       "TP_Price",
       "Result",
@@ -326,8 +333,7 @@ if all_rows:
 
   print("\n===========================================================")
   print(
-      " HH/HL CONFIRMED (BUY LOW BREAK PULLBACK -> H1 BREAK) -> NO BUY LOW"
-      " BREAK = UP MOVE"
+      " MONTHLY ULTRA-VOL SELL CANDLE -> LOW CLOSE BREAK -> RECLAIM SELL HIGH"
   )
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
@@ -352,12 +358,12 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 14)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 15)
     )
     ws.clear()
     ws.append_row([
-        "HH/HL CONFIRMED (BUY LOW BREAK PULLBACK -> H1 BREAK) -> NO BUY LOW"
-        f" BREAK = UP MOVE | {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "MONTHLY ULTRA-VOL SELL CANDLE -> LOW CLOSE BREAK -> RECLAIM SELL HIGH"
+        f" | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
