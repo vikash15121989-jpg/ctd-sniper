@@ -8,25 +8,25 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
+EMA_FAST = 10
+EMA_SLOW = 20
 LOOKBACK_20D = 20
-POC_BINS = 16
-CHOCH_ZONE_PCT = 0.020      # ±2.0% around CHoCH level to find CHoCH PoC
-RETEST_POC_BAND = 0.015     # Retest within ±1.5% of CHoCH PoC
-RETEST_SEARCH_DAYS = 20
-ENTRY_WAIT_DAYS = 5
-MAX_GAP_SHIFT_PCT = 0.04    # Safety cap: skip if gap-up > 4% above planned PoC entry
-MAX_RISK_PCT = 0.08         # Max risk cap from shifted SL to fill entry
-SLIPPAGE_PCT = 0.0015       # 0.15% conservative execution slippage
+CONS_MIN_BARS = 4            # Minimum consolidation bars around 20-EMA
+CONS_SEARCH_DAYS = 25        # Max window after CHoCH break for consolidation + turn-up
+EMA20_PROX_PCT = 0.03        # Price stays within ±3% of 20-EMA during consolidation
+MAX_RISK_PCT = 0.08          # Max 8% risk cap from entry to SL
+MAX_GAP_OPEN_PCT = 0.03      # Skip if next-day open gaps >3% above signal close
+SLIPPAGE_PCT = 0.0015        # 0.15% conservative execution slippage
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
-MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
+MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_RETEST_POC_GAPSHIFT_SL_BT"
+TAB_NAME = "WK_CHOCH3_EMA20_CONS_EMA10_TURN_OPEN_BT"
 
 print(
-    "=== CTD_SNIPER LIVE-FILL BACKTEST: GAP-UP ENTRY + PROPORTIONAL SL SHIFT"
-    " + SAME-DAY SL ==="
+    "=== CTD_SNIPER LIVE-FEEL BACKTEST: WK CHoCH -> 20-EMA CONSOLIDATION +"
+    " 10-EMA CROSS DOWN & TURN UP -> 20-EMA CLOSE -> NEXT-DAY OPEN ENTRY ==="
 )
 
 # -------------------------------------------------------------
@@ -120,150 +120,95 @@ def get_weekly_choch_level(
   return round(last_h, 2), last_dt
 
 
-def compute_choch_zone_poc(
-    highs,
-    lows,
-    vols,
-    end_idx,
-    choch_lvl,
-    lookback=60,
-    zone_pct=CHOCH_ZONE_PCT,
-    bins=POC_BINS,
-):
-  start_idx = max(0, end_idx - lookback)
-  zone_low = choch_lvl * (1.0 - zone_pct)
-  zone_high = choch_lvl * (1.0 + zone_pct)
-
-  bin_edges = np.linspace(zone_low, zone_high, bins + 1)
-  bin_vols = np.zeros(bins, dtype=float)
-
-  for i in range(start_idx, end_idx + 1):
-    h_val = float(highs[i])
-    l_val = float(lows[i])
-    v_val = float(vols[i])
-    if np.isnan(v_val) or v_val <= 0 or h_val < zone_low or l_val > zone_high:
-      continue
-
-    c_range = max(1e-6, h_val - l_val)
-    for b in range(bins):
-      b_l, b_h = bin_edges[b], bin_edges[b + 1]
-      overlap = max(0.0, min(h_val, b_h) - max(l_val, b_l))
-      if overlap > 0:
-        bin_vols[b] += v_val * (overlap / c_range)
-
-  if float(np.max(bin_vols)) <= 0:
-    return round(float(choch_lvl), 2)
-
-  best_b = int(np.argmax(bin_vols))
-  poc_val = 0.5 * (bin_edges[best_b] + bin_edges[best_b + 1])
-  return round(float(poc_val), 2)
-
-
-def simulate_gap_shifted_sl_trade(
+def simulate_next_open_trade(
     opens,
     highs,
     lows,
+    closes,
     dates,
     sig_idx,
-    planned_entry,
     base_sl,
-    wait_days=ENTRY_WAIT_DAYS,
 ):
   """
-    Live fill with proportional SL shift on gap-up:
-    - If entry candle opens at `m_open > planned_entry`, `gap_up_pct = (m_open - planned_entry) / planned_entry`.
-    - `shifted_sl = base_sl * (1.0 + gap_up_pct)` so SL shifts up by the exact same % as gap-up.
-    - Enters at `m_open` (if gapped up) or `planned_entry` (if `high >= planned_entry`), plus slippage.
-    - Checks same-day SL on entry bar and subsequent bars for 1:2 RR exit.
+    Live-feel execution on next day's open (`sig_idx + 1`):
+    - Enters at `opens[sig_idx + 1]` + slippage.
+    - Checks same-day SL hit on entry day itself.
+    - Simulates 1:2 RR exit on subsequent sessions.
     """
   n = len(highs)
-  max_wait = min(n, sig_idx + 1 + wait_days)
+  entry_k = sig_idx + 1
+  if entry_k >= n - 1:
+    return None
 
-  for m in range(sig_idx + 1, max_wait):
-    m_open = float(opens[m])
-    m_high = float(highs[m])
+  sig_close = float(closes[sig_idx])
+  next_open = float(opens[entry_k])
 
-    if m_open > planned_entry:
-      gap_up_pct = (m_open - planned_entry) / planned_entry
-      if gap_up_pct > MAX_GAP_SHIFT_PCT:
-        return None
-      shifted_sl = base_sl * (1.0 + gap_up_pct)
-      raw_entry = m_open
-    else:
-      if m_open <= base_sl:
-        return None
-      if m_high < planned_entry:
-        continue
-      gap_up_pct = 0.0
-      shifted_sl = base_sl
-      raw_entry = planned_entry
+  if next_open <= base_sl:
+    return None
+  if (next_open - sig_close) / sig_close > MAX_GAP_OPEN_PCT:
+    return None
 
-    fill_price = round(raw_entry * (1.0 + SLIPPAGE_PCT), 2)
-    effective_sl = round(shifted_sl * (1.0 - SLIPPAGE_PCT), 2)
+  fill_price = round(next_open * (1.0 + SLIPPAGE_PCT), 2)
+  effective_sl = round(base_sl * (1.0 - SLIPPAGE_PCT), 2)
 
-    if effective_sl >= fill_price:
-      return None
+  if effective_sl >= fill_price:
+    return None
 
-    risk_pts = fill_price - effective_sl
-    if risk_pts <= 0 or (risk_pts / fill_price) > MAX_RISK_PCT:
-      return None
+  risk_pts = fill_price - effective_sl
+  if risk_pts <= 0 or (risk_pts / fill_price) > MAX_RISK_PCT:
+    return None
 
-    effective_tp = round(fill_price + (RR_RATIO * risk_pts), 2)
-    entry_dt = dates[m].strftime("%Y-%m-%d")
+  effective_tp = round(fill_price + (RR_RATIO * risk_pts), 2)
+  entry_dt = dates[entry_k].strftime("%Y-%m-%d")
 
-    # Same-day SL check on entry bar
-    if float(lows[m]) <= effective_sl:
+  # Same-day SL check on entry bar
+  if float(lows[entry_k]) <= effective_sl:
+    pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+    return (
+        entry_dt,
+        entry_dt,
+        fill_price,
+        effective_sl,
+        effective_tp,
+        "LOSS",
+        pnl,
+        entry_k,
+    )
+
+  for e in range(entry_k + 1, n):
+    e_low = float(lows[e])
+    e_high = float(highs[e])
+
+    if e_low <= effective_sl:
       pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
       return (
           entry_dt,
-          entry_dt,
+          dates[e].strftime("%Y-%m-%d"),
           fill_price,
           effective_sl,
           effective_tp,
-          round(gap_up_pct * 100.0, 2),
           "LOSS",
           pnl,
-          m,
+          e,
       )
 
-    for e in range(m + 1, n):
-      e_low = float(lows[e])
-      e_high = float(highs[e])
-
-      if e_low <= effective_sl:
-        pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
-        return (
-            entry_dt,
-            dates[e].strftime("%Y-%m-%d"),
-            fill_price,
-            effective_sl,
-            effective_tp,
-            round(gap_up_pct * 100.0, 2),
-            "LOSS",
-            pnl,
-            e,
-        )
-
-      if e_high >= effective_tp:
-        pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
-        return (
-            entry_dt,
-            dates[e].strftime("%Y-%m-%d"),
-            fill_price,
-            effective_sl,
-            effective_tp,
-            round(gap_up_pct * 100.0, 2),
-            "WIN",
-            pnl,
-            e,
-        )
-
-    return None
+    if e_high >= effective_tp:
+      pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
+      return (
+          entry_dt,
+          dates[e].strftime("%Y-%m-%d"),
+          fill_price,
+          effective_sl,
+          effective_tp,
+          "WIN",
+          pnl,
+          e,
+      )
 
   return None
 
 
-def backtest_gap_shifted_sl(symbol):
+def backtest_ema20_cons_ema10_turn(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -302,27 +247,28 @@ def backtest_gap_shifted_sl(symbol):
     if df_w.index.tz is not None:
       df_w.index = df_w.index.tz_localize(None)
 
-    min_bars = LOOKBACK_20D + RETEST_SEARCH_DAYS + 6
+    min_bars = LOOKBACK_20D + CONS_SEARCH_DAYS + 8
     if len(df_d) < min_bars or len(df_w) < (WK_SWING_LEFT + WK_SWING_RIGHT + 3):
       return rows
 
+    df_d["EMA_10"] = df_d["Close"].ewm(span=EMA_FAST, adjust=False).mean()
+    df_d["EMA_20"] = df_d["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
-    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=LOOKBACK_20D).mean()
 
     opens = df_d["Open"].values.astype(float)
     highs = df_d["High"].values.astype(float)
     lows = df_d["Low"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
-    vols = df_d["Volume"].values.astype(float)
+    ema10s = df_d["EMA_10"].values.astype(float)
+    ema20s = df_d["EMA_20"].values.astype(float)
     avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
-    avg_vol = df_d["Avg_Vol_20D"].values.astype(float)
     dates = df_d.index
 
     last_exit_idx = -1
     k = LOOKBACK_20D
 
-    while k < len(df_d) - 3:
+    while k < len(df_d) - CONS_MIN_BARS - 3:
       if k <= last_exit_idx:
         k += 1
         continue
@@ -337,54 +283,63 @@ def backtest_gap_shifted_sl(symbol):
         k += 1
         continue
 
+      # 1. Daily close break above Weekly CHoCH level
       if not (closes[k - 1] <= choch_lvl and closes[k] > choch_lvl):
-        k += 1
-        continue
-
-      choch_poc = compute_choch_zone_poc(highs, lows, vols, k, choch_lvl)
-      if choch_poc is None or choch_poc <= 0:
         k += 1
         continue
 
       break_dt_str = dates[k].strftime("%Y-%m-%d")
       trade_found = False
-      retest_limit = min(len(df_d) - 2, k + 1 + RETEST_SEARCH_DAYS)
+      search_end = min(len(df_d) - 2, k + 1 + CONS_SEARCH_DAYS)
 
-      for r in range(k + 1, retest_limit):
+      # 2. Scan post-breakout bars for 20-EMA consolidation + 10-EMA cross down + 10-EMA turn up + 20-EMA close
+      for r in range(k + CONS_MIN_BARS, search_end):
         if r <= last_exit_idx:
           continue
         r_avg_to = float(avg_to[r])
-        r_avg_vol = float(avg_vol[r])
-        if (
-            np.isnan(r_avg_to)
-            or r_avg_to < MIN_TURNOVER
-            or np.isnan(r_avg_vol)
-            or r_avg_vol <= 0
-        ):
+        if np.isnan(r_avg_to) or r_avg_to < MIN_TURNOVER:
           continue
 
-        r_low = float(lows[r])
-        r_high = float(highs[r])
-        r_open = float(opens[r])
-        r_close = float(closes[r])
-        r_vol = float(vols[r])
+        # Consolidation window [r - CONS_MIN_BARS : r]
+        win_closes = closes[r - CONS_MIN_BARS : r]
+        win_ema10 = ema10s[r - CONS_MIN_BARS : r]
+        win_ema20 = ema20s[r - CONS_MIN_BARS : r]
 
-        reached_poc = (r_low <= choch_poc * (1.0 + RETEST_POC_BAND)) and (
-            r_high >= choch_poc * (1.0 - RETEST_POC_BAND)
+        # Price consolidated near 20-EMA
+        near_ema20 = np.all(
+            np.abs(win_closes - win_ema20) / win_ema20 <= EMA20_PROX_PCT
         )
-        low_vol_retest = r_vol < r_avg_vol
-        bullish_candle = r_close > r_open
-
-        if not (reached_poc and low_vol_retest and bullish_candle):
+        if not near_ema20:
           continue
 
-        retest_low = float(np.min(lows[k : r + 1]))
-        base_sl = round(min(r_low, retest_low, choch_poc * 0.985), 2)
-        if base_sl >= choch_poc:
-          base_sl = round(choch_poc * 0.98, 2)
+        # 10-EMA had crossed below 20-EMA during pullback/consolidation
+        had_bearish_ema_cross = np.any(win_ema10 < win_ema20)
+        if not had_bearish_ema_cross:
+          continue
 
-        outcome = simulate_gap_shifted_sl_trade(
-            opens, highs, lows, dates, r, choch_poc, base_sl
+        # Now on bar `r`: 10-EMA has turned upward (rising slope)
+        ema10_turning_up = (ema10s[r] > ema10s[r - 1]) and (
+            (ema10s[r] - ema10s[r - 1]) > (ema10s[r - 1] - ema10s[r - 2])
+        )
+        if not ema10_turning_up:
+          continue
+
+        # Price crosses above 20-EMA and closes above 20-EMA (and above 10-EMA)
+        crossed_above_ema20 = (closes[r - 1] <= ema20s[r - 1]) and (
+            closes[r] > ema20s[r]
+        )
+        closed_strong = (closes[r] > ema20s[r]) and (closes[r] > ema10s[r]) and (
+            closes[r] > opens[r]
+        )
+        if not (crossed_above_ema20 and closed_strong):
+          continue
+
+        # SL below consolidation swing low
+        cons_low = float(np.min(lows[r - CONS_MIN_BARS : r + 1]))
+        base_sl = round(cons_low * 0.998, 2)
+
+        outcome = simulate_next_open_trade(
+            opens, highs, lows, closes, dates, r, base_sl
         )
         if outcome is not None:
           (
@@ -393,23 +348,21 @@ def backtest_gap_shifted_sl(symbol):
               fill_px,
               eff_sl,
               eff_tp,
-              gap_pct,
               res,
               pnl,
               ex_idx,
           ) = outcome
           last_exit_idx = ex_idx
-          vol_ratio = round(r_vol / r_avg_vol, 2)
           rows.append([
               sym_clean,
               entry_dt[:4],
               choch_lvl,
-              choch_poc,
-              gap_pct,
-              fill_px,
+              round(float(ema10s[r]), 2),
+              round(float(ema20s[r]), 2),
               break_dt_str,
               dates[r].strftime("%Y-%m-%d"),
-              vol_ratio,
+              round(float(closes[r]), 2),
+              fill_px,
               entry_dt,
               exit_dt,
               eff_sl,
@@ -434,22 +387,22 @@ def backtest_gap_shifted_sl(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_gap_shifted_sl(sym))
+  all_rows.extend(backtest_ema20_cons_ema10_turn(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
       "Wk_CHoCH_Lvl",
-      "Planned_CHoCH_PoC",
-      "Gap_Up_%",
-      "Fill_Entry",
+      "EMA_10",
+      "EMA_20",
       "Daily_Break_Date",
-      "Retest_Bull_Date",
-      "Retest_Vol_vs_20D",
+      "Signal_Close_Date",
+      "Signal_Close",
+      "NextOpen_Fill",
       "Entry_Date",
       "Exit_Date",
-      "Shifted_SL",
+      "SL_Price",
       "TP_Price",
       "Result",
       "PnL_%",
@@ -464,7 +417,9 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" LIVE-FILL: GAP-UP ENTRY + PROPORTIONAL SL SHIFT + SAME-DAY SL")
+  print(
+      " LIVE-FEEL: WK CHoCH -> 20-EMA CONS + 10-EMA TURN UP -> NEXT OPEN"
+  )
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -492,12 +447,12 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "LIVE-FILL: GAP-UP ENTRY + PROPORTIONAL SL SHIFT + SAME-DAY SL |"
+        "LIVE-FEEL: WK CHoCH -> 20-EMA CONS + 10-EMA TURN UP -> NEXT OPEN |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved live-fill backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved backtest log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
