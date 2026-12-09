@@ -8,25 +8,19 @@ import pytz
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
-EMA_FAST = 10
-EMA_SLOW = 20
 LOOKBACK_20D = 20
-CONS_MIN_BARS = 4            # Minimum consolidation bars around 20-EMA
-CONS_SEARCH_DAYS = 25        # Max window after CHoCH break for consolidation + turn-up
-EMA20_PROX_PCT = 0.03        # Price stays within ±3% of 20-EMA during consolidation
-MAX_RISK_PCT = 0.08          # Max 8% risk cap from entry to SL
-MAX_GAP_OPEN_PCT = 0.03      # Skip if next-day open gaps >3% above signal close
-SLIPPAGE_PCT = 0.0015        # 0.15% conservative execution slippage
-WK_SWING_LEFT = 3
-WK_SWING_RIGHT = 3
-MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
+FVG_SEARCH_BARS = 20
+RETEST_WAIT_DAYS = 25
+MAX_RISK_PCT = 0.12
+SLIPPAGE_PCT = 0.0015       # Live feel: 0.15% conservative execution slippage
+MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_EMA20_CONS_EMA10_TURN_OPEN_BT"
+TAB_NAME = "WK_STRUCT_CHOCH_OB_FVG_MID_LIVEFEEL_BT"
 
 print(
-    "=== CTD_SNIPER LIVE-FEEL BACKTEST: WK CHoCH -> 20-EMA CONSOLIDATION +"
-    " 10-EMA CROSS DOWN & TURN UP -> 20-EMA CLOSE -> NEXT-DAY OPEN ENTRY ==="
+    "=== CTD_SNIPER LIVE-FEEL BACKTEST: VALID WK SWING CHoCH + OB + FVG 50%"
+    " MID ==="
 )
 
 # -------------------------------------------------------------
@@ -84,131 +78,192 @@ except Exception as e:
   STOCKS = []
 
 
-def get_weekly_choch_level(
-    df_w, target_dt, left=WK_SWING_LEFT, right=WK_SWING_RIGHT
+def get_valid_weekly_choch(
+    df_w: pd.DataFrame, target_dt, break_mode: str = "close"
 ):
+  """
+    Finds the latest confirmed Weekly Swing High using:
+    1. Candidate swing high `h_idx` formed on an impulse move.
+    2. Last buying candle (`Close > Open`) around/before `h_idx` has its high broken into the impulse.
+    3. Subsequent retracement breaks last buying candle low and breaks below prior Lower Low (`prev_LL`).
+    Returns (valid_high_level, swing_high_date, confirmed_date) only using data up to `target_dt`.
+    """
   if df_w is None or df_w.empty:
-    return None, None
+    return None, None, None
 
   past_w = df_w[df_w.index <= target_dt]
-  min_w_bars = left + right + 3
-  if len(past_w) < min_w_bars:
-    return None, None
+  if len(past_w) < 8:
+    return None, None, None
 
-  w_highs = past_w["High"].values.astype(float)
-  w_dates = past_w.index
+  opens = past_w["Open"].values.astype(float)
+  highs = past_w["High"].values.astype(float)
+  lows = past_w["Low"].values.astype(float)
+  closes = past_w["Close"].values.astype(float)
+  dates = past_w.index
 
-  pivot_highs = []
-  end_idx = len(past_w) - right
-  for idx in range(left, end_idx):
-    h_val = w_highs[idx]
-    left_ok = all(h_val > w_highs[idx - l] for l in range(1, left + 1))
-    right_ok = all(h_val >= w_highs[idx + r] for r in range(1, right + 1))
-    if left_ok and right_ok:
-      pivot_highs.append((idx, float(h_val), w_dates[idx]))
+  swing_lows = []
+  for j in range(1, len(past_w) - 1):
+    if lows[j] < lows[j - 1] and lows[j] <= lows[j + 1]:
+      swing_lows.append((j, float(lows[j])))
 
-  if len(pivot_highs) < 2:
-    return None, None
+  last_confirmed = (None, None, None)
 
-  prev_h = pivot_highs[-2][1]
-  last_h = pivot_highs[-1][1]
-  last_dt = pivot_highs[-1][2]
+  for h_idx in range(2, len(past_w) - 1):
+    cand_high = float(highs[h_idx])
+    if not (cand_high > highs[h_idx - 1] and cand_high >= highs[h_idx + 1]):
+      continue
 
-  if last_h > prev_h * 1.02:
-    return None, None
+    last_buy_idx = None
+    for b in range(h_idx, max(-1, h_idx - 6), -1):
+      if closes[b] > opens[b]:
+        last_buy_idx = b
+        break
+    if last_buy_idx is None:
+      continue
 
-  return round(last_h, 2), last_dt
+    buy_candle_high = float(highs[last_buy_idx])
+    buy_candle_low = float(lows[last_buy_idx])
+
+    had_buy_high_break = any(
+        float(highs[m]) > buy_candle_high
+        for m in range(last_buy_idx + 1, h_idx + 1)
+    )
+    if last_buy_idx == h_idx:
+      had_buy_high_break = cand_high > float(highs[h_idx - 1])
+
+    if not had_buy_high_break:
+      continue
+
+    prior_lls = [ll_val for (ll_idx, ll_val) in swing_lows if ll_idx < h_idx]
+    if not prior_lls:
+      continue
+    prev_ll = prior_lls[-1]
+
+    ret_broke_buy_low = False
+    confirmed_idx = None
+
+    for r in range(h_idx + 1, len(past_w)):
+      if float(lows[r]) < buy_candle_low:
+        ret_broke_buy_low = True
+
+      broke_prev_ll = (
+          (float(closes[r]) < prev_ll)
+          if break_mode == "close"
+          else (float(lows[r]) < prev_ll)
+      )
+      if ret_broke_buy_low and broke_prev_ll:
+        confirmed_idx = r
+        break
+
+    if confirmed_idx is not None:
+      last_confirmed = (
+          round(cand_high, 2),
+          dates[h_idx],
+          dates[confirmed_idx],
+      )
+
+  return last_confirmed
 
 
-def simulate_next_open_trade(
+def simulate_live_feel_fvg_mid(
     opens,
     highs,
     lows,
-    closes,
     dates,
-    sig_idx,
-    base_sl,
+    start_idx,
+    planned_mid,
+    sl_price,
+    wait_days=RETEST_WAIT_DAYS,
 ):
   """
-    Live-feel execution on next day's open (`sig_idx + 1`):
-    - Enters at `opens[sig_idx + 1]` + slippage.
-    - Checks same-day SL hit on entry day itself.
-    - Simulates 1:2 RR exit on subsequent sessions.
+    Live-feel execution for FVG 50% midpoint entry:
+    - Waits up to `wait_days` after FVG confirmation bar `start_idx` for price to reach `planned_mid`.
+    - Skips if open is already below `sl_price`.
+    - Applies 0.15% conservative slippage on entry, SL, and TP.
+    - Checks same-day SL on entry bar before evaluating subsequent bars for 1:2 RR.
     """
   n = len(highs)
-  entry_k = sig_idx + 1
-  if entry_k >= n - 1:
-    return None
+  max_wait = min(n, start_idx + 1 + wait_days)
 
-  sig_close = float(closes[sig_idx])
-  next_open = float(opens[entry_k])
+  for m in range(start_idx + 1, max_wait):
+    m_open = float(opens[m])
+    m_high = float(highs[m])
+    m_low = float(lows[m])
 
-  if next_open <= base_sl:
-    return None
-  if (next_open - sig_close) / sig_close > MAX_GAP_OPEN_PCT:
-    return None
+    if m_open <= sl_price:
+      return None
 
-  fill_price = round(next_open * (1.0 + SLIPPAGE_PCT), 2)
-  effective_sl = round(base_sl * (1.0 - SLIPPAGE_PCT), 2)
+    # Pullback reaches FVG 50% midpoint from above
+    if m_low <= planned_mid and m_high >= planned_mid:
+      raw_fill = max(planned_mid, m_open)
+      fill_price = round(raw_fill * (1.0 + SLIPPAGE_PCT), 2)
+      effective_sl = round(sl_price * (1.0 - SLIPPAGE_PCT), 2)
 
-  if effective_sl >= fill_price:
-    return None
+      if effective_sl >= fill_price:
+        return None
 
-  risk_pts = fill_price - effective_sl
-  if risk_pts <= 0 or (risk_pts / fill_price) > MAX_RISK_PCT:
-    return None
+      risk_pts = fill_price - effective_sl
+      if risk_pts <= 0 or (risk_pts / fill_price) > MAX_RISK_PCT:
+        return None
 
-  effective_tp = round(fill_price + (RR_RATIO * risk_pts), 2)
-  entry_dt = dates[entry_k].strftime("%Y-%m-%d")
-
-  # Same-day SL check on entry bar
-  if float(lows[entry_k]) <= effective_sl:
-    pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
-    return (
-        entry_dt,
-        entry_dt,
-        fill_price,
-        effective_sl,
-        effective_tp,
-        "LOSS",
-        pnl,
-        entry_k,
-    )
-
-  for e in range(entry_k + 1, n):
-    e_low = float(lows[e])
-    e_high = float(highs[e])
-
-    if e_low <= effective_sl:
-      pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
-      return (
-          entry_dt,
-          dates[e].strftime("%Y-%m-%d"),
-          fill_price,
-          effective_sl,
-          effective_tp,
-          "LOSS",
-          pnl,
-          e,
+      effective_tp = round(
+          (fill_price + (RR_RATIO * risk_pts)) * (1.0 - SLIPPAGE_PCT), 2
       )
+      if effective_tp <= fill_price:
+        return None
 
-    if e_high >= effective_tp:
-      pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
-      return (
-          entry_dt,
-          dates[e].strftime("%Y-%m-%d"),
-          fill_price,
-          effective_sl,
-          effective_tp,
-          "WIN",
-          pnl,
-          e,
-      )
+      entry_dt = dates[m].strftime("%Y-%m-%d")
+
+      # Same-day SL check on entry candle
+      if m_low <= effective_sl:
+        pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+        return (
+            entry_dt,
+            entry_dt,
+            fill_price,
+            effective_sl,
+            effective_tp,
+            "LOSS",
+            pnl,
+            m,
+        )
+
+      for e in range(m + 1, n):
+        e_low = float(lows[e])
+        e_high = float(highs[e])
+
+        if e_low <= effective_sl:
+          pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+          return (
+              entry_dt,
+              dates[e].strftime("%Y-%m-%d"),
+              fill_price,
+              effective_sl,
+              effective_tp,
+              "LOSS",
+              pnl,
+              e,
+          )
+
+        if e_high >= effective_tp:
+          pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
+          return (
+              entry_dt,
+              dates[e].strftime("%Y-%m-%d"),
+              fill_price,
+              effective_sl,
+              effective_tp,
+              "WIN",
+              pnl,
+              e,
+          )
+
+      return None
 
   return None
 
 
-def backtest_ema20_cons_ema10_turn(symbol):
+def backtest_valid_swing_choch_fvg_mid_livefeel(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -247,12 +302,9 @@ def backtest_ema20_cons_ema10_turn(symbol):
     if df_w.index.tz is not None:
       df_w.index = df_w.index.tz_localize(None)
 
-    min_bars = LOOKBACK_20D + CONS_SEARCH_DAYS + 8
-    if len(df_d) < min_bars or len(df_w) < (WK_SWING_LEFT + WK_SWING_RIGHT + 3):
+    if len(df_d) < LOOKBACK_20D + FVG_SEARCH_BARS + 8 or len(df_w) < 8:
       return rows
 
-    df_d["EMA_10"] = df_d["Close"].ewm(span=EMA_FAST, adjust=False).mean()
-    df_d["EMA_20"] = df_d["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
 
@@ -260,15 +312,13 @@ def backtest_ema20_cons_ema10_turn(symbol):
     highs = df_d["High"].values.astype(float)
     lows = df_d["Low"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
-    ema10s = df_d["EMA_10"].values.astype(float)
-    ema20s = df_d["EMA_20"].values.astype(float)
     avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
     dates = df_d.index
 
     last_exit_idx = -1
     k = LOOKBACK_20D
 
-    while k < len(df_d) - CONS_MIN_BARS - 3:
+    while k < len(df_d) - 4:
       if k <= last_exit_idx:
         k += 1
         continue
@@ -278,68 +328,43 @@ def backtest_ema20_cons_ema10_turn(symbol):
         k += 1
         continue
 
-      choch_lvl, choch_wk_dt = get_weekly_choch_level(df_w, dates[k])
-      if choch_lvl is None or dates[k] < choch_wk_dt:
+      choch_lvl, swing_h_dt, conf_dt = get_valid_weekly_choch(df_w, dates[k])
+      if choch_lvl is None or conf_dt is None or dates[k] <= conf_dt:
         k += 1
         continue
 
-      # 1. Daily close break above Weekly CHoCH level
       if not (closes[k - 1] <= choch_lvl and closes[k] > choch_lvl):
         k += 1
         continue
 
       break_dt_str = dates[k].strftime("%Y-%m-%d")
       trade_found = False
-      search_end = min(len(df_d) - 2, k + 1 + CONS_SEARCH_DAYS)
+      fvg_limit = min(len(df_d) - 3, k + 1 + FVG_SEARCH_BARS)
 
-      # 2. Scan post-breakout bars for 20-EMA consolidation + 10-EMA cross down + 10-EMA turn up + 20-EMA close
-      for r in range(k + CONS_MIN_BARS, search_end):
-        if r <= last_exit_idx:
+      for i in range(max(1, k), fvg_limit):
+        if i <= last_exit_idx:
           continue
-        r_avg_to = float(avg_to[r])
-        if np.isnan(r_avg_to) or r_avg_to < MIN_TURNOVER:
+        if np.isnan(float(avg_to[i])) or float(avg_to[i]) < MIN_TURNOVER:
           continue
 
-        # Consolidation window [r - CONS_MIN_BARS : r]
-        win_closes = closes[r - CONS_MIN_BARS : r]
-        win_ema10 = ema10s[r - CONS_MIN_BARS : r]
-        win_ema20 = ema20s[r - CONS_MIN_BARS : r]
-
-        # Price consolidated near 20-EMA
-        near_ema20 = np.all(
-            np.abs(win_closes - win_ema20) / win_ema20 <= EMA20_PROX_PCT
-        )
-        if not near_ema20:
+        is_bull_candle = float(closes[i]) > float(opens[i])
+        has_bull_fvg = float(lows[i + 1]) > float(highs[i - 1])
+        if not (is_bull_candle and has_bull_fvg):
           continue
 
-        # 10-EMA had crossed below 20-EMA during pullback/consolidation
-        had_bearish_ema_cross = np.any(win_ema10 < win_ema20)
-        if not had_bearish_ema_cross:
+        fvg_high = float(highs[i])
+        fvg_low = float(lows[i])
+        if fvg_high <= fvg_low:
           continue
 
-        # Now on bar `r`: 10-EMA has turned upward (rising slope)
-        ema10_turning_up = (ema10s[r] > ema10s[r - 1]) and (
-            (ema10s[r] - ema10s[r - 1]) > (ema10s[r - 1] - ema10s[r - 2])
-        )
-        if not ema10_turning_up:
-          continue
+        planned_mid = round(0.5 * (fvg_high + fvg_low), 2)
+        ob_low = float(np.min(lows[max(0, i - 2) : i + 1]))
+        sl_price = round(min(fvg_low, ob_low) * 0.995, 2)
+        if sl_price >= planned_mid:
+          sl_price = round(planned_mid * 0.97, 2)
 
-        # Price crosses above 20-EMA and closes above 20-EMA (and above 10-EMA)
-        crossed_above_ema20 = (closes[r - 1] <= ema20s[r - 1]) and (
-            closes[r] > ema20s[r]
-        )
-        closed_strong = (closes[r] > ema20s[r]) and (closes[r] > ema10s[r]) and (
-            closes[r] > opens[r]
-        )
-        if not (crossed_above_ema20 and closed_strong):
-          continue
-
-        # SL below consolidation swing low
-        cons_low = float(np.min(lows[r - CONS_MIN_BARS : r + 1]))
-        base_sl = round(cons_low * 0.998, 2)
-
-        outcome = simulate_next_open_trade(
-            opens, highs, lows, closes, dates, r, base_sl
+        outcome = simulate_live_feel_fvg_mid(
+            opens, highs, lows, dates, i + 1, planned_mid, sl_price
         )
         if outcome is not None:
           (
@@ -357,11 +382,11 @@ def backtest_ema20_cons_ema10_turn(symbol):
               sym_clean,
               entry_dt[:4],
               choch_lvl,
-              round(float(ema10s[r]), 2),
-              round(float(ema20s[r]), 2),
+              swing_h_dt.strftime("%Y-%m-%d"),
+              conf_dt.strftime("%Y-%m-%d"),
               break_dt_str,
-              dates[r].strftime("%Y-%m-%d"),
-              round(float(closes[r]), 2),
+              dates[i].strftime("%Y-%m-%d"),
+              planned_mid,
               fill_px,
               entry_dt,
               exit_dt,
@@ -383,27 +408,27 @@ def backtest_ema20_cons_ema10_turn(symbol):
 
 
 # -------------------------------------------------------------
-# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN LIVE-FEEL BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_ema20_cons_ema10_turn(sym))
+  all_rows.extend(backtest_valid_swing_choch_fvg_mid_livefeel(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
-      "Wk_CHoCH_Lvl",
-      "EMA_10",
-      "EMA_20",
+      "Valid_Wk_CHoCH_Lvl",
+      "Swing_High_Date",
+      "Swing_Conf_Date",
       "Daily_Break_Date",
-      "Signal_Close_Date",
-      "Signal_Close",
-      "NextOpen_Fill",
+      "FVG_Candle_Date",
+      "Planned_FVG_50Pct",
+      "Fill_Entry",
       "Entry_Date",
       "Exit_Date",
-      "SL_Price",
-      "TP_Price",
+      "Effective_SL",
+      "Effective_TP",
       "Result",
       "PnL_%",
   ]
@@ -417,9 +442,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(
-      " LIVE-FEEL: WK CHoCH -> 20-EMA CONS + 10-EMA TURN UP -> NEXT OPEN"
-  )
+  print(" LIVE-FEEL: VALID WK SWING CHoCH + OB + FVG 50% MIDPOINT ENTRY")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -447,12 +470,12 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "LIVE-FEEL: WK CHoCH -> 20-EMA CONS + 10-EMA TURN UP -> NEXT OPEN |"
+        "LIVE-FEEL: VALID WK SWING CHoCH + OB + FVG 50% MIDPOINT ENTRY |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved live-feel backtest log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
