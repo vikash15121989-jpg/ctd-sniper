@@ -9,19 +9,15 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-SWING_LEFT = 2
-SWING_RIGHT = 2
-MAX_HIGH_CLOSE_TOL = 0.01    # Allow up to +1.0% close above last buying candle's high
-WAIT_AFTER_BUY_BARS = 8      # Max bars to wait for breakout above last buying candle's high
-MAX_RISK_PCT = 0.08          # Max 8% risk cap from entry to SL
-MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
+MAX_RISK_PCT = 0.08
+MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "BULLRUN_HHHL_LASTBUY_HIGH_BT"
+TAB_NAME = "HHHL_BUY_LOW_PULLBACK_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: BULL RUN (HH + HL) -> LAST BUYING CANDLE"
-    " (NO LOW CLOSE BREAK, <=1% HIGH CLOSE TOL) -> ENTRY @ BUY HIGH ==="
+    "=== CTD_SNIPER BACKTEST: LOW -> LAST BUY LOW BREAK (VALID PULLBACK) ->"
+    " BREAK H1 (HH/HL CONFIRMED) -> NO BUY LOW BREAK = UP MOVE ==="
 )
 
 # -------------------------------------------------------------
@@ -79,100 +75,15 @@ except Exception as e:
   STOCKS = []
 
 
-def is_bull_run_hh_hl(
-    highs, lows, idx, left=SWING_LEFT, right=SWING_RIGHT, lookback=60
-):
-  """
-    Checks if up to index `idx` (with confirmed pivots using `right` bars),
-    the stock is in a bull run making Higher Highs (HH) and Higher Lows (HL).
-    """
-  start_i = max(left, idx - lookback)
-  end_i = idx - right
-  if end_i <= start_i:
-    return False
-
-  swing_highs = []
-  swing_lows = []
-
-  for p in range(start_i, end_i):
-    h_val = float(highs[p])
-    l_val = float(lows[p])
-
-    if all(h_val > highs[p - l] for l in range(1, left + 1)) and all(
-        h_val >= highs[p + r] for r in range(1, right + 1)
-    ):
-      swing_highs.append(h_val)
-
-    if all(l_val < lows[p - l] for l in range(1, left + 1)) and all(
-        l_val <= lows[p + r] for r in range(1, right + 1)
-    ):
-      swing_lows.append(l_val)
-
-  if len(swing_highs) < 2 or len(swing_lows) < 2:
-    return False
-
-  has_hh = swing_highs[-1] > swing_highs[-2]
-  has_hl = swing_lows[-1] > swing_lows[-2]
-  return bool(has_hh and has_hl)
-
-
-def simulate_buy_high_breakout(
-    highs, lows, closes, dates, b_idx, entry_price, wait_bars=WAIT_AFTER_BUY_BARS
-):
-  """
-    Starting after last buying candle `b_idx`:
-    - Ensures no bar before entry closes below `lows[b_idx]` or closes > `entry_price * (1 + MAX_HIGH_CLOSE_TOL)`.
-    - Enters at `entry_price` (`highs[b_idx]`) when `highs[m] >= entry_price`.
-    - Simulates 1:2 RR SL/TP exit on subsequent bars.
-    """
-  n = len(highs)
-  buy_low = float(lows[b_idx])
-  max_close_allowed = entry_price * (1.0 + MAX_HIGH_CLOSE_TOL)
-  limit_m = min(n - 1, b_idx + 1 + wait_bars)
-
-  entry_k = None
-  for m in range(b_idx + 1, limit_m):
-    # Check bars strictly prior to entry candle `m` for structural hold
-    prior_closes = closes[b_idx + 1 : m]
-    if len(prior_closes) > 0:
-      if np.any(prior_closes < buy_low) or np.any(
-          prior_closes > max_close_allowed
-      ):
-        return None
-
-    # Also ensure candle `m` itself hasn't already closed above tolerance before hitting entry_price
-    if float(highs[m]) >= entry_price:
-      if float(closes[m]) > max_close_allowed:
-        return None
-      entry_k = m
-      break
-
-  if entry_k is None:
-    return None
-
-  sl_price = round(float(np.min(lows[b_idx : entry_k + 1])) * 0.997, 2)
-  if sl_price >= entry_price:
-    sl_price = round(entry_price * 0.98, 2)
-
-  risk_pts = entry_price - sl_price
-  if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
-    return None
-
-  tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
-  entry_dt = dates[entry_k].strftime("%Y-%m-%d")
-
-  for e in range(entry_k + 1, n):
-    if float(lows[e]) <= sl_price:
-      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), sl_price, tp_price, "LOSS", pnl, e
-    if float(highs[e]) >= tp_price:
-      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), sl_price, tp_price, "WIN", pnl, e
-
+def find_last_buying_candle(opens, closes, start_i, end_i):
+  """Returns index of the last bullish candle (Close > Open) in [start_i : end_i + 1]."""
+  for j in range(end_i, max(-1, start_i - 1), -1):
+    if float(closes[j]) > float(opens[j]):
+      return j
   return None
 
 
-def backtest_bullrun_hhhl_lastbuy_high(symbol):
+def backtest_hhhl_buy_low_pullback(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -196,8 +107,7 @@ def backtest_bullrun_hhhl_lastbuy_high(symbol):
     if df_d.index.tz is not None:
       df_d.index = df_d.index.tz_localize(None)
 
-    min_bars = LOOKBACK_20D + SWING_LEFT + SWING_RIGHT + WAIT_AFTER_BUY_BARS + 8
-    if len(df_d) < min_bars:
+    if len(df_d) < LOOKBACK_20D + 12:
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
@@ -210,58 +120,172 @@ def backtest_bullrun_hhhl_lastbuy_high(symbol):
     avg_to = df_d["Avg_Turnover_20D"].values.astype(float)
     dates = df_d.index
 
+    n = len(df_d)
     last_exit_idx = -1
-    b = LOOKBACK_20D + SWING_LEFT + SWING_RIGHT
+    i = LOOKBACK_20D
 
-    while b < len(df_d) - 4:
-      if b <= last_exit_idx:
-        b += 1
+    while i < n - 6:
+      if i <= last_exit_idx:
+        i += 1
         continue
 
-      d_avg_to = float(avg_to[b])
-      if np.isnan(d_avg_to) or d_avg_to < MIN_TURNOVER:
-        b += 1
+      # Step 1: Pick a base/reference low L1 at index `i`
+      l1_val = float(lows[i])
+      if np.isnan(float(avg_to[i])) or float(avg_to[i]) < MIN_TURNOVER:
+        i += 1
         continue
 
-      # 1. Bull run with HH and HL
-      if not is_bull_run_hh_hl(highs, lows, b):
-        b += 1
+      # Step 2: Move up to local high H1 within next 12 bars
+      h1_idx = None
+      h1_val = -1.0
+      for j in range(i + 1, min(n - 5, i + 13)):
+        if float(highs[j]) > h1_val:
+          h1_val = float(highs[j])
+          h1_idx = j
+
+      if h1_idx is None or h1_val <= l1_val:
+        i += 1
         continue
 
-      # 2. Last buying candle (Close > Open) in impulse
-      if not (float(closes[b]) > float(opens[b])):
-        b += 1
+      # Find last buying candle (Close > Open) leading into H1
+      b1_idx = find_last_buying_candle(opens, closes, i, h1_idx)
+      if b1_idx is None:
+        i += 1
         continue
 
-      entry_price = round(float(highs[b]), 2)
-      if entry_price <= 0:
-        b += 1
+      b1_low = float(lows[b1_idx])
+
+      # Step 3: Valid pullback requires breaking `b1_low` (last buying candle low)
+      valid_pullback_idx = None
+      for p in range(h1_idx + 1, min(n - 4, h1_idx + 11)):
+        if float(lows[p]) < b1_low:
+          valid_pullback_idx = p
+          break
+
+      if valid_pullback_idx is None:
+        i += 1
         continue
 
-      outcome = simulate_buy_high_breakout(
-          highs, lows, closes, dates, b, entry_price
-      )
-      if outcome is not None:
-        entry_dt, exit_dt, sl_px, tp_px, res, pnl, ex_idx = outcome
-        last_exit_idx = ex_idx
-        rows.append([
-            sym_clean,
-            entry_dt[:4],
-            dates[b].strftime("%Y-%m-%d"),
-            round(float(opens[b]), 2),
-            round(float(lows[b]), 2),
-            round(float(closes[b]), 2),
-            entry_price,
-            entry_dt,
-            exit_dt,
-            sl_px,
-            tp_px,
-            res,
-            pnl,
-        ])
-        b = ex_idx + 1
-      else:
-        b += 1
+      # Pullback low L2 (must stay higher than L1 to form an HL)
+      l2_slice = lows[valid_pullback_idx : min(n - 3, valid_pullback_idx + 6)]
+      if len(l2_slice) == 0:
+        i += 1
+        continue
+      l2_offset = int(np.argmin(l2_slice))
+      l2_idx = valid_pullback_idx + l2_offset
+      l2_val = float(lows[l2_idx])
+
+      if l2_val <= l1_val:
+        i += 1
+        continue
+
+      # Step 4: Break above H1 to confirm HH and HL structure
+      hh_conf_idx = None
+      for c in range(l2_idx + 1, min(n - 3, l2_idx + 15)):
+        if float(highs[c]) > h1_val:
+          hh_conf_idx = c
+          break
+
+      if hh_conf_idx is None:
+        i += 1
+        continue
+
+      # Step 5: After HH/HL is confirmed, find buying candle `b2` where NO pullback breaks `b2_low`
+      # (i.e., last buying candle low is NOT broken -> should move upward)
+      trade_found = False
+      for b2 in range(hh_conf_idx, min(n - 3, hh_conf_idx + 6)):
+        if b2 <= last_exit_idx:
+          continue
+        if np.isnan(float(avg_to[b2])) or float(avg_to[b2]) < MIN_TURNOVER:
+          continue
+        if not (float(closes[b2]) > float(opens[b2])):
+          continue
+
+        b2_low = float(lows[b2])
+        b2_high = float(highs[b2])
+
+        # Check subsequent bars: if `b2_low` is NOT broken before moving above `b2_high`, enter on `b2_high`
+        no_pullback_break = True
+        entry_k = None
+
+        for m in range(b2 + 1, min(n - 1, b2 + 7)):
+          if float(lows[m]) < b2_low:
+            no_pullback_break = False
+            break
+          if float(highs[m]) >= b2_high:
+            entry_k = m
+            break
+
+        if not no_pullback_break or entry_k is None:
+          continue
+
+        entry_price = round(b2_high, 2)
+        sl_price = round(max(l2_val, b2_low) * 0.997, 2)
+        if sl_price >= entry_price:
+          sl_price = round(b2_low * 0.995, 2)
+        if sl_price >= entry_price:
+          sl_price = round(entry_price * 0.98, 2)
+
+        risk_pts = entry_price - sl_price
+        if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
+          continue
+
+        tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
+        entry_dt = dates[entry_k].strftime("%Y-%m-%d")
+
+        exit_found = False
+        for e in range(entry_k + 1, n):
+          if float(lows[e]) <= sl_price:
+            pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+            rows.append([
+                sym_clean,
+                entry_dt[:4],
+                round(l1_val, 2),
+                round(h1_val, 2),
+                round(l2_val, 2),
+                dates[b2].strftime("%Y-%m-%d"),
+                entry_price,
+                entry_dt,
+                dates[e].strftime("%Y-%m-%d"),
+                sl_price,
+                tp_price,
+                "LOSS",
+                pnl,
+            ])
+            last_exit_idx = e
+            i = e + 1
+            trade_found = True
+            exit_found = True
+            break
+
+          if float(highs[e]) >= tp_price:
+            pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+            rows.append([
+                sym_clean,
+                entry_dt[:4],
+                round(l1_val, 2),
+                round(h1_val, 2),
+                round(l2_val, 2),
+                dates[b2].strftime("%Y-%m-%d"),
+                entry_price,
+                entry_dt,
+                dates[e].strftime("%Y-%m-%d"),
+                sl_price,
+                tp_price,
+                "WIN",
+                pnl,
+            ])
+            last_exit_idx = e
+            i = e + 1
+            trade_found = True
+            exit_found = True
+            break
+
+        if exit_found:
+          break
+
+      if not trade_found:
+        i += 1
 
     return rows
   except Exception:
@@ -273,17 +297,17 @@ def backtest_bullrun_hhhl_lastbuy_high(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_bullrun_hhhl_lastbuy_high(sym))
+  all_rows.extend(backtest_hhhl_buy_low_pullback(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
-      "Buy_Candle_Date",
-      "Buy_Open",
-      "Buy_Low",
-      "Buy_Close",
-      "Entry_Buy_High",
+      "Base_L1",
+      "Swing_H1",
+      "HL_L2",
+      "Buy2_Date",
+      "Entry_Buy2_High",
       "Entry_Date",
       "Exit_Date",
       "SL_Price",
@@ -301,7 +325,10 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" BULL RUN (HH + HL) -> LAST BUYING CANDLE HIGH ENTRY")
+  print(
+      " HH/HL CONFIRMED (BUY LOW BREAK PULLBACK -> H1 BREAK) -> NO BUY LOW"
+      " BREAK = UP MOVE"
+  )
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -329,8 +356,8 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "BULL RUN (HH + HL) -> LAST BUYING CANDLE HIGH ENTRY |"
-        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "HH/HL CONFIRMED (BUY LOW BREAK PULLBACK -> H1 BREAK) -> NO BUY LOW"
+        f" BREAK = UP MOVE | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
