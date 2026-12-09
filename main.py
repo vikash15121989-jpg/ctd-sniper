@@ -10,8 +10,7 @@ import yfinance as yf
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 POC_BINS = 16
-CHOCH_ZONE_PCT = 0.020       # ±2.0% around CHoCH level to compute CHoCH PoC
-BREAK_VOL_MULT = 1.5         # High-volume CHoCH breakout: >= 1.5x 20D avg volume
+CHOCH_ZONE_PCT = 0.020       # ±2.0% around CHoCH level to find CHoCH PoC
 RETEST_POC_BAND = 0.015      # Retest within ±1.5% of CHoCH PoC
 RETEST_SEARCH_DAYS = 20
 ENTRY_WAIT_DAYS = 5
@@ -22,11 +21,11 @@ WK_SWING_RIGHT = 3
 MIN_TURNOVER = 40_000_000   # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_HIVOL_BREAK_RETEST_POC_LIVE_BT"
+TAB_NAME = "WK_CHOCH3_RETEST_POC_LIVEFEEL_BT"
 
 print(
-    "=== CTD_SNIPER LIVE-FEEL BACKTEST: HIGH-VOL WK CHoCH BREAK -> LOW-VOL"
-    " RETEST TO CHoCH PoC ==="
+    "=== CTD_SNIPER LIVE-FEEL BACKTEST: CORE 60.76% CHoCH PoC RETEST"
+    " (REALISTIC EXECUTION) ==="
 )
 
 # -------------------------------------------------------------
@@ -159,7 +158,7 @@ def compute_choch_zone_poc(
   return round(float(poc_val), 2)
 
 
-def simulate_live_feel_poc_trade(
+def simulate_live_feel_core_trade(
     opens,
     highs,
     lows,
@@ -171,9 +170,9 @@ def simulate_live_feel_poc_trade(
     wait_days=ENTRY_WAIT_DAYS,
 ):
   """
-    Live-feel execution around CHoCH PoC:
-    - No gap-up chasing if next session opens >0.5% above CHoCH PoC.
-    - Same-day SL check on the entry day itself.
+    Live-feel execution on core CHoCH PoC retest setup:
+    - No gap-up chasing if next open > PoC by >0.5%.
+    - Same-day SL check on the entry bar itself.
     - Conservative 0.15% slippage on entry and exit.
     """
   n = len(highs)
@@ -184,13 +183,10 @@ def simulate_live_feel_poc_trade(
   for m in range(sig_idx + 1, max_wait):
     m_open = float(opens[m])
     m_high = float(highs[m])
-    m_low = float(lows[m])
 
-    # Do not chase gap-ups above CHoCH PoC
     if m_open > raw_entry_price * (1.0 + MAX_GAP_ABOVE_ENTRY):
       return None
 
-    # Pre-entry SL invalidation
     if m_open <= sl_price:
       return None
 
@@ -210,7 +206,6 @@ def simulate_live_feel_poc_trade(
 
   entry_dt = dates[entry_k].strftime("%Y-%m-%d")
 
-  # Same-day SL check on entry candle
   if float(lows[entry_k]) <= effective_sl:
     pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
     return entry_dt, entry_dt, fill_price, "LOSS", pnl, entry_k
@@ -230,7 +225,7 @@ def simulate_live_feel_poc_trade(
   return None
 
 
-def backtest_hivol_break_retest_poc_live(symbol):
+def backtest_core_retest_poc_live_feel(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -295,13 +290,7 @@ def backtest_hivol_break_retest_poc_live(symbol):
         continue
 
       d_avg_to = float(avg_to[k])
-      d_avg_vol = float(avg_vol[k])
-      if (
-          np.isnan(d_avg_to)
-          or d_avg_to < MIN_TURNOVER
-          or np.isnan(d_avg_vol)
-          or d_avg_vol <= 0
-      ):
+      if np.isnan(d_avg_to) or d_avg_to < MIN_TURNOVER:
         k += 1
         continue
 
@@ -310,10 +299,7 @@ def backtest_hivol_break_retest_poc_live(symbol):
         k += 1
         continue
 
-      # 1. Daily close break above Weekly CHoCH level WITH HIGH VOLUME (>= 1.5x 20D avg)
-      is_daily_break = (closes[k - 1] <= choch_lvl) and (closes[k] > choch_lvl)
-      is_high_vol_break = float(vols[k]) >= (BREAK_VOL_MULT * d_avg_vol)
-      if not (is_daily_break and is_high_vol_break):
+      if not (closes[k - 1] <= choch_lvl and closes[k] > choch_lvl):
         k += 1
         continue
 
@@ -323,11 +309,9 @@ def backtest_hivol_break_retest_poc_live(symbol):
         continue
 
       break_dt_str = dates[k].strftime("%Y-%m-%d")
-      break_vol_ratio = round(float(vols[k]) / d_avg_vol, 2)
       trade_found = False
       retest_limit = min(len(df_d) - 2, k + 1 + RETEST_SEARCH_DAYS)
 
-      # 2. Low-volume retest to CHoCH PoC + bullish candle
       for r in range(k + 1, retest_limit):
         if r <= last_exit_idx:
           continue
@@ -367,13 +351,13 @@ def backtest_hivol_break_retest_poc_live(symbol):
 
         tp_price = round(choch_poc + (RR_RATIO * risk_pts), 2)
 
-        outcome = simulate_live_feel_poc_trade(
+        outcome = simulate_live_feel_core_trade(
             opens, highs, lows, dates, r, choch_poc, sl_price, tp_price
         )
         if outcome is not None:
           entry_dt, exit_dt, fill_px, res, pnl, ex_idx = outcome
           last_exit_idx = ex_idx
-          retest_vol_ratio = round(r_vol / r_avg_vol, 2)
+          vol_ratio = round(r_vol / r_avg_vol, 2)
           rows.append([
               sym_clean,
               entry_dt[:4],
@@ -381,9 +365,8 @@ def backtest_hivol_break_retest_poc_live(symbol):
               choch_poc,
               fill_px,
               break_dt_str,
-              break_vol_ratio,
               dates[r].strftime("%Y-%m-%d"),
-              retest_vol_ratio,
+              vol_ratio,
               entry_dt,
               exit_dt,
               sl_price,
@@ -408,7 +391,7 @@ def backtest_hivol_break_retest_poc_live(symbol):
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_hivol_break_retest_poc_live(sym))
+  all_rows.extend(backtest_core_retest_poc_live_feel(sym))
 
 if all_rows:
   cols = [
@@ -418,7 +401,6 @@ if all_rows:
       "Planned_CHoCH_PoC",
       "Fill_Entry",
       "Daily_Break_Date",
-      "Break_Vol_vs_20D",
       "Retest_Bull_Date",
       "Retest_Vol_vs_20D",
       "Entry_Date",
@@ -438,9 +420,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(
-      " LIVE-FEEL: HIGH-VOL WK CHoCH BREAK -> LOW-VOL RETEST TO CHoCH PoC"
-  )
+  print(" LIVE-FEEL: CORE 60.76% CHoCH PoC LOW-VOL RETEST")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -464,11 +444,11 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 16)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 15)
     )
     ws.clear()
     ws.append_row([
-        "LIVE-FEEL: HIGH-VOL WK CHoCH BREAK -> LOW-VOL RETEST TO CHoCH PoC |"
+        "LIVE-FEEL: CORE 60.76% CHoCH PoC LOW-VOL RETEST |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
@@ -478,3 +458,4 @@ if all_rows:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
+    
