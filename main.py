@@ -9,16 +9,16 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-MAX_RISK_PCT = 0.12          # Weekly swing setups can have wider ranges; cap max risk at 12%
+MAX_RISK_PCT = 0.12          # Max 12% risk cap from entry to SL
 MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
-RR_RATIO = 2.0
 BREAK_MODE = "close"         # "close" or "high" for breaking confirmed weekly swing high
+FIXED_TARGET_PCTS = [4.0, 6.0, 8.0, 10.0, 12.0]
 
-TAB_NAME = "WK_LLLH_SELLLOW_PULLBACK_SH_CROSS_BT"
+TAB_NAME = "WK_LLLH_FIXED_PCT_SWEEP_BT"
 
 print(
     "=== CTD_SNIPER BACKTEST: WEEKLY LL/LH -> SELL LOW BREAK PULLBACK ->"
-    " CONFIRMED SWING HIGH CROSS ==="
+    f" CONFIRMED SWING HIGH CROSS (FIXED % TARGET SWEEP: {FIXED_TARGET_PCTS}) ==="
 )
 
 # -------------------------------------------------------------
@@ -88,7 +88,6 @@ def get_confirmed_weekly_swing_high(
     2. Candidate weekly swing high `h_idx`.
     3. Last selling candle (`Close < Open`) around `h_idx`; pullback is valid ONLY
        when a subsequent candle breaks `lows[last_sell_idx]`.
-    Returns (sh_price, sh_dt, conf_dt, sell_low) or (None, None, None, None).
     """
   if df_w is None or df_w.empty:
     return None, None, None, None
@@ -171,7 +170,32 @@ def get_daily_turnover_on_or_before(df_d: pd.DataFrame, target_dt):
   return None if np.isnan(val) else val
 
 
-def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
+def simulate_fixed_pct_target(
+    w_highs, w_lows, w_dates, start_idx, entry_price, sl_price, target_pct
+):
+  """
+    Simulates a trade with a fixed `%` target (`target_pct`) above `entry_price`
+    and structural `sl_price` below `entry_price`.
+    """
+  tp_price = round(entry_price * (1.0 + (target_pct / 100.0)), 2)
+  n_w = len(w_highs)
+
+  for e in range(start_idx, n_w):
+    e_low = float(w_lows[e])
+    e_high = float(w_highs[e])
+
+    if e_low <= sl_price:
+      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+      return "LOSS", pnl, w_dates[e].strftime("%Y-%m-%d"), e
+
+    if e_high >= tp_price:
+      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+      return "WIN", pnl, w_dates[e].strftime("%Y-%m-%d"), e
+
+  return None
+
+
+def backtest_fixed_pct_sweep(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -222,14 +246,9 @@ def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
     w_dates = df_w.index
 
     n_w = len(df_w)
-    last_exit_w_idx = -1
     w_idx = 6
 
     while w_idx < n_w - 2:
-      if w_idx <= last_exit_w_idx:
-        w_idx += 1
-        continue
-
       sh_price, sh_dt, conf_dt, sell_low = get_confirmed_weekly_swing_high(
           df_w, w_dates[w_idx]
       )
@@ -237,9 +256,11 @@ def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
         w_idx += 1
         continue
 
-      # Cross above confirmed weekly swing high on bar `w_idx`
       crossed = (
-          (float(w_closes[w_idx - 1]) <= sh_price and float(w_closes[w_idx]) > sh_price)
+          (
+              float(w_closes[w_idx - 1]) <= sh_price
+              and float(w_closes[w_idx]) > sh_price
+          )
           if BREAK_MODE == "close"
           else (float(w_highs[w_idx]) >= sh_price)
       )
@@ -254,7 +275,6 @@ def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
         continue
 
       entry_price = sh_price
-      # Structural SL below pullback/swing low between confirmation and cross
       conf_pos = int(np.searchsorted(w_dates, conf_dt))
       sl_ref_low = float(np.min(w_lows[conf_pos : w_idx + 1]))
       sl_price = round(min(sl_ref_low, float(w_lows[w_idx])) * 0.995, 2)
@@ -266,60 +286,35 @@ def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
         w_idx += 1
         continue
 
-      tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
       entry_dt_str = entry_dt_obj.strftime("%Y-%m-%d")
+      max_exit_idx = w_idx
 
-      trade_closed = False
-      for e in range(w_idx, n_w):
-        e_low = float(w_lows[e])
-        e_high = float(w_highs[e])
-
-        if e_low <= sl_price:
-          pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+      for tgt_pct in FIXED_TARGET_PCTS:
+        sim = simulate_fixed_pct_target(
+            w_highs, w_lows, w_dates, w_idx, entry_price, sl_price, tgt_pct
+        )
+        if sim is not None:
+          res, pnl, exit_dt_str, ex_idx = sim
+          tp_price = round(entry_price * (1.0 + (tgt_pct / 100.0)), 2)
           rows.append([
               sym_clean,
               entry_dt_str[:4],
+              f"{tgt_pct:.1f}%",
               sh_price,
               sh_dt.strftime("%Y-%m-%d"),
               conf_dt.strftime("%Y-%m-%d"),
-              sell_low,
               entry_price,
               entry_dt_str,
-              w_dates[e].strftime("%Y-%m-%d"),
+              exit_dt_str,
               sl_price,
               tp_price,
-              "LOSS",
+              res,
               pnl,
           ])
-          last_exit_w_idx = e
-          w_idx = e + 1
-          trade_closed = True
-          break
+          if ex_idx > max_exit_idx:
+            max_exit_idx = ex_idx
 
-        if e_high >= tp_price:
-          pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-          rows.append([
-              sym_clean,
-              entry_dt_str[:4],
-              sh_price,
-              sh_dt.strftime("%Y-%m-%d"),
-              conf_dt.strftime("%Y-%m-%d"),
-              sell_low,
-              entry_price,
-              entry_dt_str,
-              w_dates[e].strftime("%Y-%m-%d"),
-              sl_price,
-              tp_price,
-              "WIN",
-              pnl,
-          ])
-          last_exit_w_idx = e
-          w_idx = e + 1
-          trade_closed = True
-          break
-
-      if not trade_closed:
-        w_idx += 1
+      w_idx = max_exit_idx + 1
 
     return rows
   except Exception:
@@ -327,20 +322,20 @@ def backtest_wk_lllh_selllow_pullback_sh_cross(symbol):
 
 
 # -------------------------------------------------------------
-# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN FIXED-% TARGET SWEEP, PRINT COMPARISON & SAVE TO SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_wk_lllh_selllow_pullback_sh_cross(sym))
+  all_rows.extend(backtest_fixed_pct_sweep(sym))
 
 if all_rows:
   cols = [
       "Symbol",
       "Year",
+      "Target_Pct",
       "Conf_Wk_Swing_High",
       "Swing_High_Date",
       "Pullback_Conf_Date",
-      "Sell_Candle_Low",
       "Entry_Swing_High",
       "Entry_Week",
       "Exit_Week",
@@ -350,35 +345,27 @@ if all_rows:
       "PnL_%",
   ]
   df_all = pd.DataFrame(all_rows, columns=cols)
-  tot = len(df_all)
-  w = len(df_all[df_all["Result"] == "WIN"])
-  l = len(df_all[df_all["Result"] == "LOSS"])
-  wr = round((w / tot) * 100, 2)
-  pnl = round(df_all["PnL_%"].sum(), 2)
-  num_years = max(1, df_all["Year"].nunique())
-  avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(
-      " WEEKLY LL/LH -> SELL LOW BREAK PULLBACK -> CONFIRMED SWING HIGH"
-      " CROSS"
-  )
+  print(" FIXED % TARGET COMPARISON (WEEKLY LL/LH -> SH CROSS)")
   print("===========================================================")
-  for yr, grp in df_all.groupby("Year", sort=True):
-    y_tot = len(grp)
-    y_w = len(grp[grp["Result"] == "WIN"])
-    y_l = len(grp[grp["Result"] == "LOSS"])
-    y_wr = round((y_w / y_tot) * 100, 2) if y_tot else 0.0
-    y_pnl = round(grp["PnL_%"].sum(), 2)
+  for tgt_pct in FIXED_TARGET_PCTS:
+    label = f"{tgt_pct:.1f}%"
+    grp = df_all[df_all["Target_Pct"] == label]
+    if grp.empty:
+      print(f" TARGET {label:>5} | Trades:    0 | Win Rate:    0.00% | PnL:     0.00%")
+      continue
+    g_tot = len(grp)
+    g_w = len(grp[grp["Result"] == "WIN"])
+    g_l = len(grp[grp["Result"] == "LOSS"])
+    g_wr = round((g_w / g_tot) * 100, 2)
+    g_pnl = round(grp["PnL_%"].sum(), 2)
+    num_years = max(1, grp["Year"].nunique())
+    avg_yr = round(g_tot / num_years, 1)
     print(
-        f" YEAR {yr} | Trades: {y_tot:<4} | Wins: {y_w:<4} | Losses:"
-        f" {y_l:<4} | Win Rate: {y_wr:>6}% | PnL: {y_pnl:>8}%"
+        f" TARGET {label:>5} | Trades: {g_tot:<4} (~{avg_yr}/yr) | Wins: {g_w:<4}"
+        f" | Losses: {g_l:<4} | Win Rate: {g_wr:>6}% | PnL: {g_pnl:>8}%"
     )
-  print("-----------------------------------------------------------")
-  print(
-      f" OVERALL | Trades: {tot:<4} (~{avg_yr}/yr) | Wins: {w:<4} | Losses:"
-      f" {l:<4} | Win Rate: {wr:>6}% | PnL: {pnl:>8}%"
-  )
   print("===========================================================")
 
   try:
@@ -386,18 +373,17 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 14)
+        else sh.add_worksheet(TAB_NAME, max(4000, len(all_rows) + 20), 14)
     )
     ws.clear()
     ws.append_row([
-        "WEEKLY LL/LH -> SELL LOW BREAK PULLBACK -> CONFIRMED SWING HIGH"
-        f" CROSS | {datetime.now(IST).strftime('%d-%b-%Y')}"
+        "WEEKLY LL/LH -> SH CROSS FIXED % TARGET SWEEP"
+        f" ({FIXED_TARGET_PCTS}) | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved fixed-% sweep log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
   print("⚠️ Koi trade nahi mili.")
-    
