@@ -10,22 +10,23 @@ import yfinance as yf
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 POC_BINS = 16
-CHOCH_ZONE_PCT = 0.020       # ±2.0% around CHoCH level to find CHoCH PoC
-RETEST_POC_BAND = 0.015      # Retest within ±1.5% of CHoCH PoC
+CHOCH_ZONE_PCT = 0.020      # ±2.0% around CHoCH level to find CHoCH PoC
+RETEST_POC_BAND = 0.015     # Retest within ±1.5% of CHoCH PoC
 RETEST_SEARCH_DAYS = 20
 ENTRY_WAIT_DAYS = 5
-MAX_GAP_ABOVE_ENTRY = 0.005  # Live feel: skip if next open > PoC by >0.5% (no gap chase)
-SLIPPAGE_PCT = 0.0015        # Live feel: 0.15% conservative execution slippage
+MAX_GAP_SHIFT_PCT = 0.04    # Safety cap: skip if gap-up > 4% above planned PoC entry
+MAX_RISK_PCT = 0.08         # Max risk cap from shifted SL to fill entry
+SLIPPAGE_PCT = 0.0015       # 0.15% conservative execution slippage
 WK_SWING_LEFT = 3
 WK_SWING_RIGHT = 3
-MIN_TURNOVER = 40_000_000   # ₹4 Cr minimum 20D avg turnover
+MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
 RR_RATIO = 2.0
 
-TAB_NAME = "WK_CHOCH3_RETEST_POC_LIVEFEEL_BT"
+TAB_NAME = "WK_CHOCH3_RETEST_POC_GAPSHIFT_SL_BT"
 
 print(
-    "=== CTD_SNIPER LIVE-FEEL BACKTEST: CORE 60.76% CHoCH PoC RETEST"
-    " (REALISTIC EXECUTION) ==="
+    "=== CTD_SNIPER LIVE-FILL BACKTEST: GAP-UP ENTRY + PROPORTIONAL SL SHIFT"
+    " + SAME-DAY SL ==="
 )
 
 # -------------------------------------------------------------
@@ -158,74 +159,111 @@ def compute_choch_zone_poc(
   return round(float(poc_val), 2)
 
 
-def simulate_live_feel_core_trade(
+def simulate_gap_shifted_sl_trade(
     opens,
     highs,
     lows,
     dates,
     sig_idx,
-    raw_entry_price,
-    sl_price,
-    tp_price,
+    planned_entry,
+    base_sl,
     wait_days=ENTRY_WAIT_DAYS,
 ):
   """
-    Live-feel execution on core CHoCH PoC retest setup:
-    - No gap-up chasing if next open > PoC by >0.5%.
-    - Same-day SL check on the entry bar itself.
-    - Conservative 0.15% slippage on entry and exit.
+    Live fill with proportional SL shift on gap-up:
+    - If entry candle opens at `m_open > planned_entry`, `gap_up_pct = (m_open - planned_entry) / planned_entry`.
+    - `shifted_sl = base_sl * (1.0 + gap_up_pct)` so SL shifts up by the exact same % as gap-up.
+    - Enters at `m_open` (if gapped up) or `planned_entry` (if `high >= planned_entry`), plus slippage.
+    - Checks same-day SL on entry bar and subsequent bars for 1:2 RR exit.
     """
   n = len(highs)
   max_wait = min(n, sig_idx + 1 + wait_days)
-  entry_k = None
-  fill_price = None
 
   for m in range(sig_idx + 1, max_wait):
     m_open = float(opens[m])
     m_high = float(highs[m])
 
-    if m_open > raw_entry_price * (1.0 + MAX_GAP_ABOVE_ENTRY):
+    if m_open > planned_entry:
+      gap_up_pct = (m_open - planned_entry) / planned_entry
+      if gap_up_pct > MAX_GAP_SHIFT_PCT:
+        return None
+      shifted_sl = base_sl * (1.0 + gap_up_pct)
+      raw_entry = m_open
+    else:
+      if m_open <= base_sl:
+        return None
+      if m_high < planned_entry:
+        continue
+      gap_up_pct = 0.0
+      shifted_sl = base_sl
+      raw_entry = planned_entry
+
+    fill_price = round(raw_entry * (1.0 + SLIPPAGE_PCT), 2)
+    effective_sl = round(shifted_sl * (1.0 - SLIPPAGE_PCT), 2)
+
+    if effective_sl >= fill_price:
       return None
 
-    if m_open <= sl_price:
+    risk_pts = fill_price - effective_sl
+    if risk_pts <= 0 or (risk_pts / fill_price) > MAX_RISK_PCT:
       return None
 
-    if m_high >= raw_entry_price:
-      entry_k = m
-      trigger_px = max(raw_entry_price, m_open)
-      fill_price = round(trigger_px * (1.0 + SLIPPAGE_PCT), 2)
-      break
+    effective_tp = round(fill_price + (RR_RATIO * risk_pts), 2)
+    entry_dt = dates[m].strftime("%Y-%m-%d")
 
-  if entry_k is None or fill_price is None:
-    return None
-
-  effective_sl = round(sl_price * (1.0 - SLIPPAGE_PCT), 2)
-  effective_tp = round(tp_price * (1.0 - SLIPPAGE_PCT), 2)
-  if effective_sl >= fill_price or effective_tp <= fill_price:
-    return None
-
-  entry_dt = dates[entry_k].strftime("%Y-%m-%d")
-
-  if float(lows[entry_k]) <= effective_sl:
-    pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
-    return entry_dt, entry_dt, fill_price, "LOSS", pnl, entry_k
-
-  for e in range(entry_k + 1, n):
-    e_low = float(lows[e])
-    e_high = float(highs[e])
-
-    if e_low <= effective_sl:
+    # Same-day SL check on entry bar
+    if float(lows[m]) <= effective_sl:
       pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), fill_price, "LOSS", pnl, e
+      return (
+          entry_dt,
+          entry_dt,
+          fill_price,
+          effective_sl,
+          effective_tp,
+          round(gap_up_pct * 100.0, 2),
+          "LOSS",
+          pnl,
+          m,
+      )
 
-    if e_high >= effective_tp:
-      pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
-      return entry_dt, dates[e].strftime("%Y-%m-%d"), fill_price, "WIN", pnl, e
+    for e in range(m + 1, n):
+      e_low = float(lows[e])
+      e_high = float(highs[e])
+
+      if e_low <= effective_sl:
+        pnl = round(((effective_sl - fill_price) / fill_price) * 100.0, 2)
+        return (
+            entry_dt,
+            dates[e].strftime("%Y-%m-%d"),
+            fill_price,
+            effective_sl,
+            effective_tp,
+            round(gap_up_pct * 100.0, 2),
+            "LOSS",
+            pnl,
+            e,
+        )
+
+      if e_high >= effective_tp:
+        pnl = round(((effective_tp - fill_price) / fill_price) * 100.0, 2)
+        return (
+            entry_dt,
+            dates[e].strftime("%Y-%m-%d"),
+            fill_price,
+            effective_sl,
+            effective_tp,
+            round(gap_up_pct * 100.0, 2),
+            "WIN",
+            pnl,
+            e,
+        )
+
+    return None
 
   return None
 
 
-def backtest_core_retest_poc_live_feel(symbol):
+def backtest_gap_shifted_sl(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -341,21 +379,25 @@ def backtest_core_retest_poc_live_feel(symbol):
           continue
 
         retest_low = float(np.min(lows[k : r + 1]))
-        sl_price = round(min(r_low, retest_low, choch_poc * 0.985), 2)
-        if sl_price >= choch_poc:
-          sl_price = round(choch_poc * 0.98, 2)
+        base_sl = round(min(r_low, retest_low, choch_poc * 0.985), 2)
+        if base_sl >= choch_poc:
+          base_sl = round(choch_poc * 0.98, 2)
 
-        risk_pts = choch_poc - sl_price
-        if risk_pts <= 0 or (risk_pts / choch_poc) > 0.08:
-          continue
-
-        tp_price = round(choch_poc + (RR_RATIO * risk_pts), 2)
-
-        outcome = simulate_live_feel_core_trade(
-            opens, highs, lows, dates, r, choch_poc, sl_price, tp_price
+        outcome = simulate_gap_shifted_sl_trade(
+            opens, highs, lows, dates, r, choch_poc, base_sl
         )
         if outcome is not None:
-          entry_dt, exit_dt, fill_px, res, pnl, ex_idx = outcome
+          (
+              entry_dt,
+              exit_dt,
+              fill_px,
+              eff_sl,
+              eff_tp,
+              gap_pct,
+              res,
+              pnl,
+              ex_idx,
+          ) = outcome
           last_exit_idx = ex_idx
           vol_ratio = round(r_vol / r_avg_vol, 2)
           rows.append([
@@ -363,14 +405,15 @@ def backtest_core_retest_poc_live_feel(symbol):
               entry_dt[:4],
               choch_lvl,
               choch_poc,
+              gap_pct,
               fill_px,
               break_dt_str,
               dates[r].strftime("%Y-%m-%d"),
               vol_ratio,
               entry_dt,
               exit_dt,
-              sl_price,
-              tp_price,
+              eff_sl,
+              eff_tp,
               res,
               pnl,
           ])
@@ -387,11 +430,11 @@ def backtest_core_retest_poc_live_feel(symbol):
 
 
 # -------------------------------------------------------------
-# 2. RUN LIVE-FEEL BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
+# 2. RUN BACKTEST, PRINT SUMMARY & SAVE TO GOOGLE SHEET
 # -------------------------------------------------------------
 all_rows = []
 for sym in STOCKS:
-  all_rows.extend(backtest_core_retest_poc_live_feel(sym))
+  all_rows.extend(backtest_gap_shifted_sl(sym))
 
 if all_rows:
   cols = [
@@ -399,13 +442,14 @@ if all_rows:
       "Year",
       "Wk_CHoCH_Lvl",
       "Planned_CHoCH_PoC",
+      "Gap_Up_%",
       "Fill_Entry",
       "Daily_Break_Date",
       "Retest_Bull_Date",
       "Retest_Vol_vs_20D",
       "Entry_Date",
       "Exit_Date",
-      "SL_Price",
+      "Shifted_SL",
       "TP_Price",
       "Result",
       "PnL_%",
@@ -420,7 +464,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" LIVE-FEEL: CORE 60.76% CHoCH PoC LOW-VOL RETEST")
+  print(" LIVE-FILL: GAP-UP ENTRY + PROPORTIONAL SL SHIFT + SAME-DAY SL")
   print("===========================================================")
   for yr, grp in df_all.groupby("Year", sort=True):
     y_tot = len(grp)
@@ -444,16 +488,16 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 15)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 16)
     )
     ws.clear()
     ws.append_row([
-        "LIVE-FEEL: CORE 60.76% CHoCH PoC LOW-VOL RETEST |"
+        "LIVE-FILL: GAP-UP ENTRY + PROPORTIONAL SL SHIFT + SAME-DAY SL |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved live-feel backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved live-fill backtest log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
