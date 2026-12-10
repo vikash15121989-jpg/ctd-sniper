@@ -12,18 +12,17 @@ IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 MAX_RISK_PCT = 0.12
 MIN_TURNOVER = 40_000_000      # ₹4 Cr minimum 20D avg turnover
+RETEST_BAND_PCT = 0.02         # Pullback within 2% around CHoCH LH level
+FIXED_TARGET_PCT = 4.0
+EXTRA_TARGET_PCTS = [6.0, 8.0]
 RR_RATIO = 2.0
-FIXED_TARGET_PCTS = [4.0, 6.0, 8.0]
 
 LEFT_BARS = 3
 RIGHT_BARS = 3
 
-TAB_NAME = "WK_LIVE_MATCHED_BT"
+TAB_NAME = "WK_CHOCH_RETEST_4PCT_BT"
 
-print(
-    "=== CTD_SNIPER BACKTEST: LIVE-MATCHED ENTRY (CLOSED BAR SETUP -> NEXT"
-    " BAR GTT TRIGGER) ==="
-)
+print("=== CTD_SNIPER BACKTEST: WEEKLY CHoCH -> EOD RETEST + VOLUME -> 4% TARGET ===")
 
 NON_STOCK_KEYWORDS = (
     "BEES",
@@ -165,51 +164,32 @@ def get_all_choch_events(
   return choch_events
 
 
-def has_bearish_bos(
-    highs: np.ndarray,
-    lows: np.ndarray,
-    closes: np.ndarray,
-    start_idx: int,
-    up_to_idx: int,
-) -> bool:
-  pivots = extract_3l3r_pivots(highs, lows, max(0, up_to_idx - 1))
-  swing_lows = [x[3] for x in pivots if x[2] == "L" and x[0] >= start_idx]
-  if not swing_lows:
-    return False
-
-  bearish_bos_lvl = min(swing_lows)
-  for k in range(start_idx, up_to_idx + 1):
-    if float(closes[k]) < bearish_bos_lvl:
-      return True
-  return False
+def simulate_fixed_pct(d_highs, d_lows, start_idx, entry_price, sl_price, tgt_pct):
+  tp_price = round(entry_price * (1.0 + (tgt_pct / 100.0)), 2)
+  for e in range(start_idx, len(d_highs)):
+    if float(d_lows[e]) <= sl_price:
+      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+      return "LOSS", pnl, e
+    if float(d_highs[e]) >= tp_price:
+      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+      return "WIN", pnl, e
+  return None
 
 
-def simulate_rr_trade(w_highs, w_lows, w_dates, start_idx, entry_price, sl_price):
+def simulate_rr_trade(d_highs, d_lows, d_dates, start_idx, entry_price, sl_price):
   risk_pts = entry_price - sl_price
   tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
-  for e in range(start_idx, len(w_highs)):
-    if float(w_lows[e]) <= sl_price:
+  for e in range(start_idx, len(d_highs)):
+    if float(d_lows[e]) <= sl_price:
       pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-      return "LOSS", pnl, w_dates[e].strftime("%Y-%m-%d"), tp_price, e
-    if float(w_highs[e]) >= tp_price:
+      return "LOSS", pnl, d_dates[e].strftime("%Y-%m-%d"), tp_price, e
+    if float(d_highs[e]) >= tp_price:
       pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-      return "WIN", pnl, w_dates[e].strftime("%Y-%m-%d"), tp_price, e
+      return "WIN", pnl, d_dates[e].strftime("%Y-%m-%d"), tp_price, e
   return None
 
 
-def simulate_fixed_pct(w_highs, w_lows, start_idx, entry_price, sl_price, tgt_pct):
-  tp_price = round(entry_price * (1.0 + (tgt_pct / 100.0)), 2)
-  for e in range(start_idx, len(w_highs)):
-    if float(w_lows[e]) <= sl_price:
-      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-      return "LOSS", pnl
-    if float(w_highs[e]) >= tp_price:
-      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-      return "WIN", pnl
-  return None
-
-
-def backtest_live_matched_symbol(symbol: str):
+def backtest_choch_retest_eod(symbol: str):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -233,14 +213,15 @@ def backtest_live_matched_symbol(symbol: str):
     if df_d.index.tz is not None:
       df_d.index = df_d.index.tz_localize(None)
 
-    if len(df_d) < LOOKBACK_20D + 40:
+    if len(df_d) < LOOKBACK_20D + 60:
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
+    df_d["Avg_Vol_20D"] = df_d["Volume"].rolling(window=LOOKBACK_20D).mean()
 
     df_w = resample_to_weekly(df_d)
-    if len(df_w) < LEFT_BARS + RIGHT_BARS + 7:
+    if len(df_w) < LEFT_BARS + RIGHT_BARS + 6:
       return rows
 
     w_opens = df_w["Open"].values.astype(float)
@@ -249,125 +230,137 @@ def backtest_live_matched_symbol(symbol: str):
     w_closes = df_w["Close"].values.astype(float)
     w_dates = df_w.index
 
-    # Last closed weekly bar index (exclude potentially unfinished trailing week)
-    n_w_closed = len(df_w) - 1
     all_choch = get_all_choch_events(
-        w_opens, w_highs, w_lows, w_closes, w_dates, n_w_closed - 2
+        w_opens, w_highs, w_lows, w_closes, w_dates, len(df_w) - 3
     )
     if not all_choch:
       return rows
 
-    d_dates = df_d.index
+    d_opens = df_d["Open"].values.astype(float)
+    d_highs = df_d["High"].values.astype(float)
+    d_lows = df_d["Low"].values.astype(float)
+    d_closes = df_d["Close"].values.astype(float)
+    d_vols = df_d["Volume"].values.astype(float)
     d_to20 = df_d["Avg_Turnover_20D"].values.astype(float)
+    d_vol20 = df_d["Avg_Vol_20D"].values.astype(float)
+    d_dates = df_d.index
 
-    last_exit_w_idx = -1
+    last_exit_d_idx = -1
 
-    # Signal locked at closed bar `sig_idx`; GTT trigger checked on subsequent bars `trig_idx > sig_idx`
-    for sig_idx in range(LEFT_BARS + RIGHT_BARS + 3, n_w_closed - 2):
-      if sig_idx <= last_exit_w_idx:
+    for ch in all_choch:
+      choch_dt = ch["choch_dt"]
+      lh_price = ch["lh_price"]
+      ll_price = ch["ll_price"]
+
+      start_d_idx = int(np.searchsorted(d_dates, choch_dt, side="right"))
+      if start_d_idx < LOOKBACK_20D + 2 or start_d_idx >= len(df_d) - 3:
         continue
 
-      prior_choch = [c for c in all_choch if c["choch_idx"] < sig_idx]
-      if not prior_choch:
-        continue
+      retest_seen = False
+      retest_low = None
+      retest_vol_low = None
 
-      recent_choch = prior_choch[-1]
-      c_idx = recent_choch["choch_idx"]
-      c_price = recent_choch["lh_price"]
-
-      if has_bearish_bos(w_highs, w_lows, w_closes, c_idx + 1, sig_idx):
-        continue
-
-      pivots_now = extract_3l3r_pivots(w_highs, w_lows, sig_idx - 1)
-      post_higher_shs = [
-          x[3] for x in pivots_now if x[2] == "H" and x[0] > c_idx and x[3] > c_price
-      ]
-      if not post_higher_shs:
-        continue
-
-      bos_level = round(float(min(post_higher_shs)), 2)
-
-      # Only take setup if `bos_level` has NOT already been crossed on or before `sig_idx`
-      if float(w_highs[sig_idx]) >= bos_level or any(
-          float(w_closes[k]) > bos_level for k in range(c_idx + 1, sig_idx + 1)
-      ):
-        continue
-
-      sig_dt_obj = w_dates[sig_idx]
-      d_pos = int(np.searchsorted(d_dates, sig_dt_obj, side="right")) - 1
-      if d_pos < LOOKBACK_20D - 1 or np.isnan(d_to20[d_pos]) or d_to20[d_pos] < MIN_TURNOVER:
-        continue
-
-      entry_price = bos_level
-      sl_ref_low = float(np.min(w_lows[c_idx : sig_idx + 1]))
-      sl_price = round(min(sl_ref_low, float(w_lows[sig_idx])) * 0.995, 2)
-      if sl_price >= entry_price:
-        sl_price = round(entry_price * 0.95, 2)
-
-      risk_pts = entry_price - sl_price
-      if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
-        continue
-
-      # Simulate GTT trigger after signal lock (`trig_idx > sig_idx`)
-      entry_w_idx = None
-      for trig_idx in range(sig_idx + 1, n_w_closed):
-        if trig_idx <= last_exit_w_idx:
+      for d_idx in range(start_d_idx, len(df_d) - 2):
+        if d_idx <= last_exit_d_idx:
           continue
-        # If SL is breached before GTT entry triggers, setup becomes invalid
-        if float(w_lows[trig_idx]) <= sl_price:
-          break
-        if float(w_highs[trig_idx]) >= entry_price:
-          entry_w_idx = trig_idx
+
+        if float(d_closes[d_idx]) < ll_price * 0.99:
+          retest_seen = False
           break
 
-      if entry_w_idx is None:
-        continue
+        lower_band = lh_price * (1.0 - RETEST_BAND_PCT)
+        upper_band = lh_price * (1.0 + RETEST_BAND_PCT)
 
-      rr_sim = simulate_rr_trade(
-          w_highs[:n_w_closed],
-          w_lows[:n_w_closed],
-          w_dates[:n_w_closed],
-          entry_w_idx,
-          entry_price,
-          sl_price,
-      )
-      if rr_sim is None:
-        continue
+        if float(d_lows[d_idx]) <= upper_band and float(d_highs[d_idx]) >= lower_band:
+          retest_seen = True
+          retest_low = (
+              float(d_lows[d_idx])
+              if retest_low is None
+              else min(retest_low, float(d_lows[d_idx]))
+          )
+          retest_vol_low = (
+              float(d_vols[d_idx])
+              if retest_vol_low is None
+              else min(retest_vol_low, float(d_vols[d_idx]))
+          )
+          continue
 
-      res_1_2, pnl_1_2, exit_dt_str, tp_1_2, ex_idx = rr_sim
+        if retest_seen and retest_low is not None:
+          eod_bounce = (
+              float(d_closes[d_idx]) > lh_price
+              and float(d_closes[d_idx]) > float(d_opens[d_idx])
+              and float(d_closes[d_idx - 1]) <= upper_band
+          )
+          if not eod_bounce:
+            continue
 
-      pct_outcomes = {}
-      for pct in FIXED_TARGET_PCTS:
-        p_sim = simulate_fixed_pct(
-            w_highs[:n_w_closed],
-            w_lows[:n_w_closed],
-            entry_w_idx,
-            entry_price,
-            sl_price,
-            pct,
-        )
-        pct_outcomes[pct] = p_sim[0] if p_sim else "OPEN"
+          if (
+              np.isnan(d_to20[d_idx])
+              or np.isnan(d_vol20[d_idx])
+              or d_to20[d_idx] < MIN_TURNOVER
+          ):
+            continue
 
-      entry_dt_str = w_dates[entry_w_idx].strftime("%Y-%m-%d")
-      rows.append([
-          sym_clean,
-          entry_dt_str[:4],
-          recent_choch["choch_dt"].strftime("%Y-%m-%d"),
-          recent_choch["lh_price"],
-          w_dates[sig_idx].strftime("%Y-%m-%d"),
-          entry_price,
-          entry_dt_str,
-          exit_dt_str,
-          sl_price,
-          tp_1_2,
-          res_1_2,
-          pnl_1_2,
-          pct_outcomes.get(4.0, "OPEN"),
-          pct_outcomes.get(6.0, "OPEN"),
-          pct_outcomes.get(8.0, "OPEN"),
-      ])
+          vol_dryup_ok = (
+              retest_vol_low is not None and retest_vol_low <= d_vol20[d_idx] * 1.15
+          )
+          vol_bounce_ok = d_vols[d_idx] >= d_vol20[d_idx] * 0.85
+          if not (vol_dryup_ok and vol_bounce_ok):
+            continue
 
-      last_exit_w_idx = ex_idx
+          entry_price = round(float(d_closes[d_idx]), 2)
+          sl_price = round(min(retest_low, float(d_lows[d_idx])) * 0.995, 2)
+          if sl_price >= entry_price:
+            sl_price = round(entry_price * 0.96, 2)
+
+          risk_pts = entry_price - sl_price
+          if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
+            continue
+
+          sim_4 = simulate_fixed_pct(
+              d_highs, d_lows, d_idx + 1, entry_price, sl_price, FIXED_TARGET_PCT
+          )
+          if sim_4 is None:
+            continue
+
+          res_4, pnl_4, ex_4_idx = sim_4
+
+          extra_res = {}
+          for ep in EXTRA_TARGET_PCTS:
+            sp = simulate_fixed_pct(
+                d_highs, d_lows, d_idx + 1, entry_price, sl_price, ep
+            )
+            extra_res[ep] = sp[0] if sp else "OPEN"
+
+          rr_sim = simulate_rr_trade(
+              d_highs, d_lows, d_dates, d_idx + 1, entry_price, sl_price
+          )
+          res_rr = rr_sim[0] if rr_sim else "OPEN"
+          pnl_rr = rr_sim[1] if rr_sim else 0.0
+
+          entry_dt_str = d_dates[d_idx].strftime("%Y-%m-%d")
+          rows.append([
+              sym_clean,
+              entry_dt_str[:4],
+              choch_dt.strftime("%Y-%m-%d"),
+              lh_price,
+              entry_dt_str,
+              entry_price,
+              sl_price,
+              round(d_to20[d_idx] / 10_000_000, 2),
+              round(d_vols[d_idx] / max(1.0, d_vol20[d_idx]), 2),
+              res_4,
+              pnl_4,
+              extra_res.get(6.0, "OPEN"),
+              extra_res.get(8.0, "OPEN"),
+              res_rr,
+              pnl_rr,
+          ])
+
+          last_exit_d_idx = ex_4_idx
+          retest_seen = False
+          retest_low = None
+          retest_vol_low = None
 
     return rows
   except Exception:
@@ -379,7 +372,7 @@ t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_live_matched_symbol(sym))
+  all_rows.extend(backtest_choch_retest_eod(sym))
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
@@ -392,58 +385,50 @@ if all_rows:
   cols = [
       "Symbol",
       "Year",
-      "Recent_CHoCH_Date",
+      "WK_CHoCH_Date",
       "CHoCH_LH_Level",
-      "Signal_Lock_Week",
+      "EOD_Entry_Date",
       "Entry_Price",
-      "Entry_Week",
-      "Exit_Week",
       "SL_Price",
-      "TP_1_2RR",
-      "Result_1_2RR",
+      "TO20_Cr",
+      "Vol_vs_20D_Avg",
+      "Res_4Pct",
+      "PnL_4Pct_%",
+      "Res_6Pct",
+      "Res_8Pct",
+      "Res_1_2RR",
       "PnL_1_2RR_%",
-      "Tgt_4Pct_Res",
-      "Tgt_6Pct_Res",
-      "Tgt_8Pct_Res",
   ]
   df_all = pd.DataFrame(all_rows, columns=cols)
 
   tot = len(df_all)
-  w_rr = len(df_all[df_all["Result_1_2RR"] == "WIN"])
-  wr_rr = round((w_rr / tot) * 100, 2)
-  pnl_rr = round(df_all["PnL_1_2RR_%"].sum(), 2)
+  w_4 = len(df_all[df_all["Res_4Pct"] == "WIN"])
+  wr_4 = round((w_4 / tot) * 100, 2)
+  pnl_4 = round(df_all["PnL_4Pct_%"].sum(), 2)
   num_years = max(1, df_all["Year"].nunique())
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" LIVE-MATCHED WEEKLY SWING BACKTEST")
+  print(" WEEKLY CHoCH -> EOD RETEST + VOLUME -> 4% TARGET BACKTEST")
   print("===========================================================")
   print(
-      f" 1:2 RR OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_rr}% |"
-      f" PnL: {pnl_rr}%"
+      f" 4% TARGET OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_4}% |"
+      f" PnL: {pnl_4}%"
   )
-  for pct, col_name in [
-      (4.0, "Tgt_4Pct_Res"),
-      (6.0, "Tgt_6Pct_Res"),
-      (8.0, "Tgt_8Pct_Res"),
-  ]:
+  for col_name, lbl in [("Res_6Pct", "6% TGT"), ("Res_8Pct", "8% TGT")]:
     closed = df_all[df_all[col_name].isin(["WIN", "LOSS"])]
     if not closed.empty:
-      c_w = len(closed[closed[col_name] == "WIN"])
-      c_wr = round((c_w / len(closed)) * 100, 2)
-      print(
-          f" FIXED {pct:>4.1f}% | Closed: {len(closed):<4} | Wins: {c_w:<4} |"
-          f" Win Rate: {c_wr:>6}%"
-      )
+      cw = len(closed[closed[col_name] == "WIN"])
+      cwr = round((cw / len(closed)) * 100, 2)
+      print(f" {lbl:<8} | Closed: {len(closed):<4} | Wins: {cw:<4} | WR: {cwr:>6}%")
   print("-----------------------------------------------------------")
   for yr, grp in df_all.groupby("Year", sort=True):
-    y_tot = len(grp)
-    y_w = len(grp[grp["Result_1_2RR"] == "WIN"])
-    y_wr = round((y_w / y_tot) * 100, 2) if y_tot else 0.0
-    y_pnl = round(grp["PnL_1_2RR_%"].sum(), 2)
+    yt = len(grp)
+    yw = len(grp[grp["Res_4Pct"] == "WIN"])
+    ywr = round((yw / yt) * 100, 2) if yt else 0.0
+    ypnl = round(grp["PnL_4Pct_%"].sum(), 2)
     print(
-        f" YEAR {yr} | Trades: {y_tot:<4} | 1:2 WR: {y_wr:>6}% | 1:2 PnL:"
-        f" {y_pnl:>8}%"
+        f" YEAR {yr} | Trades: {yt:<4} | 4% WR: {ywr:>6}% | 4% PnL: {ypnl:>8}%"
     )
   print("===========================================================")
 
@@ -456,7 +441,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "LIVE-MATCHED WK SWING BACKTEST |"
+        "WK CHoCH -> EOD RETEST + VOLUME -> 4% TARGET |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
