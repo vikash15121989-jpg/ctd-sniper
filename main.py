@@ -10,15 +10,16 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-MAX_RISK_PCT = 0.12          # Max 12% risk cap from entry to SL
+MAX_RISK_PCT = 0.12          # Max 12% risk cap from actual fill to SL
 MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
+MAX_GAP_UP_PCT = 0.015       # Skip if next trading day opens >1.5% above sh_price
 BREAK_MODE = "close"         # "close" or "high" for breaking confirmed weekly swing high
 FIXED_TARGET_PCTS = [4.0, 6.0, 8.0, 10.0, 12.0]
 
-TAB_NAME = "WK_LLLH_DAILY_EXEC_SWEEP_BT"
+TAB_NAME = "WK_LLLH_FILL_GUARD_SWEEP_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: WEEKLY LL/LH -> SH CROSS (DAILY ORDER-OF-EXECUTION"
+    "=== CTD_SNIPER BACKTEST: WEEKLY LL/LH -> SH CROSS (REALISTIC FILL GUARD"
     f" SWEEP: {FIXED_TARGET_PCTS}) ==="
 )
 
@@ -176,7 +177,7 @@ def simulate_fixed_pct_daily(
 ):
   """
     Simulates fixed % target (`target_pct`) vs structural `sl_price` on daily
-    candles starting from `start_d_idx` (after the entry week/trigger).
+    candles starting from `start_d_idx`.
     """
   tp_price = round(entry_price * (1.0 + (target_pct / 100.0)), 2)
   n_d = len(d_highs)
@@ -196,7 +197,7 @@ def simulate_fixed_pct_daily(
   return None
 
 
-def backtest_fixed_pct_daily_sweep(symbol):
+def backtest_fixed_pct_fill_guard_sweep(symbol):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -241,6 +242,7 @@ def backtest_fixed_pct_daily_sweep(symbol):
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
 
+    d_opens = df_d["Open"].values.astype(float)
     d_highs = df_d["High"].values.astype(float)
     d_lows = df_d["Low"].values.astype(float)
     d_dates = df_d.index
@@ -279,25 +281,37 @@ def backtest_fixed_pct_daily_sweep(symbol):
         w_idx += 1
         continue
 
-      entry_price = sh_price
+      start_d_idx = int(np.searchsorted(d_dates, entry_dt_obj, side="right"))
+      if start_d_idx >= len(d_highs):
+        w_idx += 1
+        continue
+
+      # Realistic Fill Guard on next trading day after weekly close
+      next_open = float(d_opens[start_d_idx])
+      max_allowed_fill = sh_price * (1.0 + MAX_GAP_UP_PCT)
+      if next_open > max_allowed_fill:
+        w_idx += 1
+        continue
+
+      entry_price = round(max(sh_price, next_open), 2)
+
       conf_pos = int(np.searchsorted(w_dates, conf_dt))
       sl_ref_low = float(np.min(w_lows[conf_pos : w_idx + 1]))
       sl_price = round(min(sl_ref_low, float(w_lows[w_idx])) * 0.995, 2)
       if sl_price >= entry_price:
         sl_price = round(entry_price * 0.95, 2)
 
+      if next_open <= sl_price:
+        w_idx += 1
+        continue
+
       risk_pts = entry_price - sl_price
       if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
         w_idx += 1
         continue
 
-      # Start daily simulation on the next trading day after entry week closes
-      start_d_idx = int(np.searchsorted(d_dates, entry_dt_obj, side="right"))
-      if start_d_idx >= len(d_highs):
-        w_idx += 1
-        continue
-
       entry_dt_str = entry_dt_obj.strftime("%Y-%m-%d")
+      exec_dt_str = d_dates[start_d_idx].strftime("%Y-%m-%d")
       max_exit_d_idx = start_d_idx - 1
 
       for tgt_pct in FIXED_TARGET_PCTS:
@@ -321,7 +335,7 @@ def backtest_fixed_pct_daily_sweep(symbol):
               sh_dt.strftime("%Y-%m-%d"),
               conf_dt.strftime("%Y-%m-%d"),
               entry_price,
-              entry_dt_str,
+              exec_dt_str,
               exit_dt_str,
               sl_price,
               tp_price,
@@ -331,7 +345,6 @@ def backtest_fixed_pct_daily_sweep(symbol):
           if ex_d_idx > max_exit_d_idx:
             max_exit_d_idx = ex_d_idx
 
-      # Advance weekly index past the daily exit date
       if max_exit_d_idx >= start_d_idx:
         exit_dt_obj = d_dates[max_exit_d_idx]
         next_w_idx = int(np.searchsorted(w_dates, exit_dt_obj, side="right"))
@@ -345,14 +358,14 @@ def backtest_fixed_pct_daily_sweep(symbol):
 
 
 # -------------------------------------------------------------
-# 2. RUN FIXED-% TARGET SWEEP, PRINT COMPARISON & SAVE TO SHEET
+# 2. RUN FIXED-% TARGET SWEEP WITH FILL GUARD & SAVE TO SHEET
 # -------------------------------------------------------------
 all_rows = []
 t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_fixed_pct_daily_sweep(sym))
+  all_rows.extend(backtest_fixed_pct_fill_guard_sweep(sym))
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
@@ -369,8 +382,8 @@ if all_rows:
       "Conf_Wk_Swing_High",
       "Swing_High_Date",
       "Pullback_Conf_Date",
-      "Entry_Swing_High",
-      "Entry_Week",
+      "Actual_Entry_Price",
+      "Exec_Start_Date",
       "Exit_Date",
       "SL_Price",
       "TP_Price",
@@ -380,7 +393,7 @@ if all_rows:
   df_all = pd.DataFrame(all_rows, columns=cols)
 
   print("\n===========================================================")
-  print(" FIXED % TARGET COMPARISON (DAILY ORDER OF EXECUTION)")
+  print(" FIXED % TARGET COMPARISON (WITH REALISTIC FILL GUARD)")
   print("===========================================================")
   for tgt_pct in FIXED_TARGET_PCTS:
     label = f"{tgt_pct:.1f}%"
@@ -410,12 +423,12 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "WEEKLY LL/LH -> SH CROSS (DAILY ORDER OF EXECUTION SWEEP"
+        "WEEKLY LL/LH -> SH CROSS (FILL GUARD SWEEP"
         f" {FIXED_TARGET_PCTS}) | {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved daily-execution sweep log to '{TAB_NAME}'!")
+    print(f"✅ Saved fill-guard sweep log to '{TAB_NAME}'!")
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
