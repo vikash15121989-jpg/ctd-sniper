@@ -10,17 +10,19 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
-MAX_RISK_PCT = 0.12          # Max 12% risk cap from actual fill to SL
+MAX_RISK_PCT = 0.12          # Max 12% risk cap from entry to SL
 MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
-MAX_GAP_UP_PCT = 0.015       # Skip if next trading day opens >1.5% above sh_price
-BREAK_MODE = "close"         # "close" or "high" for breaking confirmed weekly swing high
-FIXED_TARGET_PCTS = [4.0, 6.0, 8.0, 10.0, 12.0]
+FIXED_TARGET_PCT = 4.0       # Primary target % from backtest
+MAX_CHASE_ABOVE_SH = 0.015   # Max 1.5% above sh_price for immediate GTT readiness
+MAX_BELOW_SH_WATCH = 0.05    # Watch if within 5% below sh_price and above SL
 
-TAB_NAME = "WK_LLLH_FILL_GUARD_SWEEP_BT"
+SHEET_NAME = "CTD_Sniper"
+WATCHLIST_TAB = "Watchlist"
+READY_TAB = "Ready For Tomorrow"
 
 print(
-    "=== CTD_SNIPER BACKTEST: WEEKLY LL/LH -> SH CROSS (REALISTIC FILL GUARD"
-    f" SWEEP: {FIXED_TARGET_PCTS}) ==="
+    "=== CTD_SNIPER LIVE SCANNER: WEEKLY LL/LH -> SELL LOW BREAK ->"
+    " SH ENTRY & STRUCTURAL SL -> 'Ready For Tomorrow' ==="
 )
 
 # -------------------------------------------------------------
@@ -67,8 +69,8 @@ def is_equity_stock(symbol: str) -> bool:
 
 try:
   gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
-  sh = gc.open("CTD_Sniper")
-  raw = sh.worksheet("Watchlist").col_values(1)
+  sh = gc.open(SHEET_NAME)
+  raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
   STOCKS = list(
       dict.fromkeys([s.strip().upper() for s in raw if is_equity_stock(s)])
   )
@@ -80,41 +82,36 @@ except Exception as e:
 
 def get_confirmed_weekly_swing_high(
     df_w: pd.DataFrame,
-    target_dt,
     pullback_break_mode: str = "close",
     require_ll_lh: bool = True,
 ):
   """
-    Finds the latest confirmed Weekly Swing High up to `target_dt` without look-ahead:
-    1. Optional prior downtrend context (`LL` + `LH`) on weekly candles.
+    Finds the latest confirmed Weekly Swing High without look-ahead:
+    1. Prior downtrend context (`LL` + `LH`) on weekly candles.
     2. Candidate weekly swing high `h_idx`.
     3. Last selling candle (`Close < Open`) around `h_idx`; pullback is valid ONLY
        when a subsequent candle breaks `lows[last_sell_idx]`.
     """
-  if df_w is None or df_w.empty:
-    return None, None, None, None
+  if df_w is None or df_w.empty or len(df_w) < 6:
+    return None, None, None, None, None
 
-  past_w = df_w[df_w.index <= target_dt]
-  if len(past_w) < 6:
-    return None, None, None, None
-
-  opens = past_w["Open"].values.astype(float)
-  highs = past_w["High"].values.astype(float)
-  lows = past_w["Low"].values.astype(float)
-  closes = past_w["Close"].values.astype(float)
-  dates = past_w.index
+  opens = df_w["Open"].values.astype(float)
+  highs = df_w["High"].values.astype(float)
+  lows = df_w["Low"].values.astype(float)
+  closes = df_w["Close"].values.astype(float)
+  dates = df_w.index
 
   local_highs = []
   local_lows = []
-  for j in range(1, len(past_w) - 1):
+  for j in range(1, len(df_w) - 1):
     if highs[j] > highs[j - 1] and highs[j] >= highs[j + 1]:
       local_highs.append((j, float(highs[j])))
     if lows[j] < lows[j - 1] and lows[j] <= lows[j + 1]:
       local_lows.append((j, float(lows[j])))
 
-  confirmed_result = (None, None, None, None)
+  confirmed_result = (None, None, None, None, None)
 
-  for h_idx in range(2, len(past_w) - 1):
+  for h_idx in range(2, len(df_w) - 1):
     sh_price = float(highs[h_idx])
     if not (sh_price > highs[h_idx - 1] and sh_price >= highs[h_idx + 1]):
       continue
@@ -140,7 +137,7 @@ def get_confirmed_weekly_swing_high(
     sell_low = float(lows[last_sell_idx])
 
     conf_idx = None
-    for p in range(h_idx + 1, len(past_w)):
+    for p in range(h_idx + 1, len(df_w)):
       broke_sell_low = (
           (float(closes[p]) < sell_low)
           if pullback_break_mode == "close"
@@ -153,59 +150,23 @@ def get_confirmed_weekly_swing_high(
     if conf_idx is not None:
       confirmed_result = (
           round(sh_price, 2),
+          h_idx,
+          conf_idx,
           dates[h_idx],
           dates[conf_idx],
-          round(sell_low, 2),
       )
 
   return confirmed_result
 
 
-def get_daily_turnover_on_or_before(df_d: pd.DataFrame, target_dt):
-  """Returns 20D average turnover on or before `target_dt` without look-ahead."""
-  if df_d is None or df_d.empty:
-    return None
-  sub = df_d[df_d.index <= target_dt]
-  if len(sub) < LOOKBACK_20D:
-    return None
-  val = float(sub["Avg_Turnover_20D"].iloc[-1])
-  return None if np.isnan(val) else val
-
-
-def simulate_fixed_pct_daily(
-    d_highs, d_lows, d_dates, start_d_idx, entry_price, sl_price, target_pct
-):
-  """
-    Simulates fixed % target (`target_pct`) vs structural `sl_price` on daily
-    candles starting from `start_d_idx`.
-    """
-  tp_price = round(entry_price * (1.0 + (target_pct / 100.0)), 2)
-  n_d = len(d_highs)
-
-  for e in range(start_d_idx, n_d):
-    e_low = float(d_lows[e])
-    e_high = float(d_highs[e])
-
-    if e_low <= sl_price:
-      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
-      return "LOSS", pnl, d_dates[e].strftime("%Y-%m-%d"), e
-
-    if e_high >= tp_price:
-      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
-      return "WIN", pnl, d_dates[e].strftime("%Y-%m-%d"), e
-
-  return None
-
-
-def backtest_fixed_pct_fill_guard_sweep(symbol):
-  rows = []
+def scan_stock_for_tomorrow(symbol: str):
   try:
     sym_clean = clean_symbol(symbol)
     ticker = f"{sym_clean}.NS"
 
     df_d = yf.download(
         ticker,
-        start="2014-01-01",
+        period="6mo",
         interval="1d",
         auto_adjust=False,
         progress=False,
@@ -213,7 +174,7 @@ def backtest_fixed_pct_fill_guard_sweep(symbol):
     )
     df_w = yf.download(
         ticker,
-        start="2014-01-01",
+        period="3y",
         interval="1wk",
         auto_adjust=False,
         progress=False,
@@ -221,7 +182,7 @@ def backtest_fixed_pct_fill_guard_sweep(symbol):
     )
 
     if df_d is None or df_d.empty or df_w is None or df_w.empty:
-      return rows
+      return None
 
     if isinstance(df_d.columns, pd.MultiIndex):
       df_d.columns = df_d.columns.get_level_values(0)
@@ -236,201 +197,145 @@ def backtest_fixed_pct_fill_guard_sweep(symbol):
     if df_w.index.tz is not None:
       df_w.index = df_w.index.tz_localize(None)
 
-    if len(df_w) < 8 or len(df_d) < LOOKBACK_20D + 10:
-      return rows
+    if len(df_w) < 8 or len(df_d) < LOOKBACK_20D + 2:
+      return None
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
-    df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
+    avg_to = float(df_d["Turnover"].tail(LOOKBACK_20D).mean())
+    if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
+      return None
 
-    d_opens = df_d["Open"].values.astype(float)
-    d_highs = df_d["High"].values.astype(float)
-    d_lows = df_d["Low"].values.astype(float)
-    d_dates = df_d.index
+    sh_price, h_idx, conf_idx, sh_dt, conf_dt = (
+        get_confirmed_weekly_swing_high(df_w)
+    )
+    if sh_price is None or conf_idx is None:
+      return None
 
-    w_highs = df_w["High"].values.astype(float)
     w_lows = df_w["Low"].values.astype(float)
     w_closes = df_w["Close"].values.astype(float)
-    w_dates = df_w.index
+    last_w_idx = len(df_w) - 1
 
-    n_w = len(df_w)
-    w_idx = 6
+    # Ensure weekly swing-high cross/breakout has occurred on or after confirmation
+    if last_w_idx <= conf_idx:
+      return None
 
-    while w_idx < n_w - 2:
-      sh_price, sh_dt, conf_dt, sell_low = get_confirmed_weekly_swing_high(
-          df_w, w_dates[w_idx]
-      )
-      if sh_price is None or conf_dt is None or w_dates[w_idx] <= conf_dt:
-        w_idx += 1
-        continue
-
-      crossed = (
-          (
-              float(w_closes[w_idx - 1]) <= sh_price
-              and float(w_closes[w_idx]) > sh_price
-          )
-          if BREAK_MODE == "close"
-          else (float(w_highs[w_idx]) >= sh_price)
-      )
-      if not crossed:
-        w_idx += 1
-        continue
-
-      entry_dt_obj = w_dates[w_idx]
-      avg_to = get_daily_turnover_on_or_before(df_d, entry_dt_obj)
-      if avg_to is None or avg_to < MIN_TURNOVER:
-        w_idx += 1
-        continue
-
-      start_d_idx = int(np.searchsorted(d_dates, entry_dt_obj, side="right"))
-      if start_d_idx >= len(d_highs):
-        w_idx += 1
-        continue
-
-      # Realistic Fill Guard on next trading day after weekly close
-      next_open = float(d_opens[start_d_idx])
-      max_allowed_fill = sh_price * (1.0 + MAX_GAP_UP_PCT)
-      if next_open > max_allowed_fill:
-        w_idx += 1
-        continue
-
-      entry_price = round(max(sh_price, next_open), 2)
-
-      conf_pos = int(np.searchsorted(w_dates, conf_dt))
-      sl_ref_low = float(np.min(w_lows[conf_pos : w_idx + 1]))
-      sl_price = round(min(sl_ref_low, float(w_lows[w_idx])) * 0.995, 2)
-      if sl_price >= entry_price:
-        sl_price = round(entry_price * 0.95, 2)
-
-      if next_open <= sl_price:
-        w_idx += 1
-        continue
-
-      risk_pts = entry_price - sl_price
-      if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
-        w_idx += 1
-        continue
-
-      entry_dt_str = entry_dt_obj.strftime("%Y-%m-%d")
-      exec_dt_str = d_dates[start_d_idx].strftime("%Y-%m-%d")
-      max_exit_d_idx = start_d_idx - 1
-
-      for tgt_pct in FIXED_TARGET_PCTS:
-        sim = simulate_fixed_pct_daily(
-            d_highs,
-            d_lows,
-            d_dates,
-            start_d_idx,
-            entry_price,
-            sl_price,
-            tgt_pct,
+    # Check if latest weekly candle or recent week crossed sh_price
+    crossed_now_or_recently = (
+        float(w_closes[last_w_idx]) > sh_price
+        or (
+            last_w_idx >= 1
+            and float(w_closes[last_w_idx - 1]) <= sh_price
+            and float(w_closes[last_w_idx]) > sh_price
         )
-        if sim is not None:
-          res, pnl, exit_dt_str, ex_d_idx = sim
-          tp_price = round(entry_price * (1.0 + (tgt_pct / 100.0)), 2)
-          rows.append([
-              sym_clean,
-              entry_dt_str[:4],
-              f"{tgt_pct:.1f}%",
-              sh_price,
-              sh_dt.strftime("%Y-%m-%d"),
-              conf_dt.strftime("%Y-%m-%d"),
-              entry_price,
-              exec_dt_str,
-              exit_dt_str,
-              sl_price,
-              tp_price,
-              res,
-              pnl,
-          ])
-          if ex_d_idx > max_exit_d_idx:
-            max_exit_d_idx = ex_d_idx
+    )
+    if not crossed_now_or_recently:
+      return None
 
-      if max_exit_d_idx >= start_d_idx:
-        exit_dt_obj = d_dates[max_exit_d_idx]
-        next_w_idx = int(np.searchsorted(w_dates, exit_dt_obj, side="right"))
-        w_idx = max(w_idx + 1, next_w_idx)
-      else:
-        w_idx += 1
+    cmp_price = round(float(df_d["Close"].iloc[-1]), 2)
+    entry_price = round(float(sh_price), 2)
 
-    return rows
+    sl_ref_low = float(np.min(w_lows[conf_idx : last_w_idx + 1]))
+    sl_price = round(min(sl_ref_low, float(w_lows[last_w_idx])) * 0.995, 2)
+    if sl_price >= entry_price:
+      sl_price = round(entry_price * 0.95, 2)
+
+    # Skip if price has already broken below structural SL
+    if cmp_price <= sl_price:
+      return None
+
+    risk_pct = ((entry_price - sl_price) / entry_price) * 100.0
+    if risk_pct <= 0 or (risk_pct / 100.0) > MAX_RISK_PCT:
+      return None
+
+    # Classify readiness for tomorrow's session
+    if entry_price <= cmp_price <= entry_price * (1.0 + MAX_CHASE_ABOVE_SH):
+      status = "READY_GTT_NOW"
+    elif entry_price * (1.0 - MAX_BELOW_SH_WATCH) <= cmp_price < entry_price:
+      status = "WATCH_SH_CROSS"
+    else:
+      return None
+
+    tp_4pct = round(entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2)
+    avg_to_cr = round(avg_to / 10_000_000.0, 2)
+    tv_url = f"https://in.tradingview.com/chart/?symbol=NSE:{sym_clean}"
+
+    return [
+        sym_clean,
+        status,
+        cmp_price,
+        entry_price,
+        sl_price,
+        tp_4pct,
+        round(risk_pct, 2),
+        sh_dt.strftime("%Y-%m-%d"),
+        conf_dt.strftime("%Y-%m-%d"),
+        avg_to_cr,
+        tv_url,
+    ]
   except Exception:
-    return []
+    return None
 
 
 # -------------------------------------------------------------
-# 2. RUN FIXED-% TARGET SWEEP WITH FILL GUARD & SAVE TO SHEET
+# 2. RUN SCANNER & WRITE 'Ready For Tomorrow' SHEET
 # -------------------------------------------------------------
-all_rows = []
+ready_rows = []
 t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_fixed_pct_fill_guard_sweep(sym))
+  row = scan_stock_for_tomorrow(sym)
+  if row is not None:
+    ready_rows.append(row)
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
-        f"⏳ Progress: {i}/{total_stocks} stocks | Rows found: {len(all_rows)}"
+        f"⏳ Progress: {i}/{total_stocks} stocks | Ready found: {len(ready_rows)}"
         f" | Elapsed: {elapsed}s",
         flush=True,
     )
 
-if all_rows:
-  cols = [
-      "Symbol",
-      "Year",
-      "Target_Pct",
-      "Conf_Wk_Swing_High",
-      "Swing_High_Date",
-      "Pullback_Conf_Date",
-      "Actual_Entry_Price",
-      "Exec_Start_Date",
-      "Exit_Date",
-      "SL_Price",
-      "TP_Price",
-      "Result",
-      "PnL_%",
-  ]
-  df_all = pd.DataFrame(all_rows, columns=cols)
+cols = [
+    "Symbol",
+    "Status",
+    "CMP",
+    "Entry_Price",
+    "SL_Price",
+    "Target_4Pct",
+    "Risk_%",
+    "Swing_High_Date",
+    "Pullback_Conf_Date",
+    "Avg_Turnover_Cr",
+    "TradingView",
+]
 
-  print("\n===========================================================")
-  print(" FIXED % TARGET COMPARISON (WITH REALISTIC FILL GUARD)")
-  print("===========================================================")
-  for tgt_pct in FIXED_TARGET_PCTS:
-    label = f"{tgt_pct:.1f}%"
-    grp = df_all[df_all["Target_Pct"] == label]
-    if grp.empty:
-      print(f" TARGET {label:>5} | Trades:    0 | Win Rate:    0.00% | PnL:     0.00%")
-      continue
-    g_tot = len(grp)
-    g_w = len(grp[grp["Result"] == "WIN"])
-    g_l = len(grp[grp["Result"] == "LOSS"])
-    g_wr = round((g_w / g_tot) * 100, 2)
-    g_pnl = round(grp["PnL_%"].sum(), 2)
-    num_years = max(1, grp["Year"].nunique())
-    avg_yr = round(g_tot / num_years, 1)
+if ready_rows:
+  ready_rows.sort(key=lambda r: (0 if r[1] == "READY_GTT_NOW" else 1, r[6]))
+  print(f"\n✅ Total stocks ready/watching for tomorrow: {len(ready_rows)}")
+  for r in ready_rows[:25]:
     print(
-        f" TARGET {label:>5} | Trades: {g_tot:<4} (~{avg_yr}/yr) | Wins: {g_w:<4}"
-        f" | Losses: {g_l:<4} | Win Rate: {g_wr:>6}% | PnL: {g_pnl:>8}%"
+        f"  {r[0]:<12} | {r[1]:<16} | CMP: {r[2]:<8} | Entry: {r[3]:<8}"
+        f" | SL: {r[4]:<8} | TP4%: {r[5]:<8} | Risk: {r[6]}%"
     )
-  print("===========================================================")
-
-  try:
-    titles = [x.title for x in sh.worksheets()]
-    ws = (
-        sh.worksheet(TAB_NAME)
-        if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(4000, len(all_rows) + 20), 14)
-    )
-    ws.clear()
-    ws.append_row([
-        "WEEKLY LL/LH -> SH CROSS (FILL GUARD SWEEP"
-        f" {FIXED_TARGET_PCTS}) | {datetime.now(IST).strftime('%d-%b-%Y')}"
-    ])
-    ws.append_row(cols)
-    ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved fill-guard sweep log to '{TAB_NAME}'!")
-  except Exception as e:
-    print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Koi trade nahi mili.")
+  print("\n⚠️ Koi stock abhi tomorrow ke liye ready nahi mila.")
+
+try:
+  titles = [x.title for x in sh.worksheets()]
+  ws = (
+      sh.worksheet(READY_TAB)
+      if READY_TAB in titles
+      else sh.add_worksheet(READY_TAB, max(1000, len(ready_rows) + 20), len(cols))
+  )
+  ws.clear()
+  ws.append_row([
+      f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | "
+      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}"
+  ])
+  ws.append_row(cols)
+  if ready_rows:
+    ws.append_rows(ready_rows, value_input_option="USER_ENTERED")
+  print(f"✅ Updated '{READY_TAB}' sheet ({len(ready_rows)} rows)!")
+except Exception as e:
+  print(f"❌ Sheet update error: {e}")
     
