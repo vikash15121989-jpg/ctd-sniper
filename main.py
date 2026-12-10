@@ -19,11 +19,10 @@ FIXED_TARGET_PCTS = [4.0, 6.0, 8.0]
 LEFT_BARS = 3
 RIGHT_BARS = 3
 
-TAB_NAME = "WK_RECENT_CHOCH_NOBOS_BT"
+TAB_NAME = "WK_TRADE_ONLY_IF_NO_BOS_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST (FAST): MOST RECENT WEEKLY 3L+3R CHOCH (ONLY IF"
-    " NO BOS YET) ==="
+    "=== CTD_SNIPER BACKTEST: TRADE ONLY WHEN BOS HAS NOT HAPPENED YET ==="
 )
 
 NON_STOCK_KEYWORDS = (
@@ -166,6 +165,32 @@ def get_all_choch_events(
   return choch_events
 
 
+def has_bos_happened(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    c_idx: int,
+    c_price: float,
+    up_to_idx: int,
+) -> bool:
+  """
+    Returns True if a post-CHoCH swing high has already been broken by close
+    after `c_idx` up to `up_to_idx`. Returns False if NO BOS has happened yet.
+    """
+  pivots = extract_3l3r_pivots(highs, lows, max(0, up_to_idx - 1))
+  post_higher_shs = [
+      x[3] for x in pivots if x[2] == "H" and x[0] > c_idx and x[3] > c_price
+  ]
+  if not post_higher_shs:
+    return False
+
+  first_bos_lvl = min(post_higher_shs)
+  for k in range(c_idx + 1, up_to_idx + 1):
+    if float(closes[k]) > first_bos_lvl:
+      return True
+  return False
+
+
 def simulate_rr_trade(w_highs, w_lows, w_dates, start_idx, entry_price, sl_price):
   risk_pts = entry_price - sl_price
   tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
@@ -191,7 +216,7 @@ def simulate_fixed_pct(w_highs, w_lows, start_idx, entry_price, sl_price, tgt_pc
   return None
 
 
-def backtest_recent_choch_no_bos_symbol(symbol: str):
+def backtest_trade_only_before_bos(symbol: str):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -254,23 +279,11 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
       c_idx = recent_choch["choch_idx"]
       c_price = recent_choch["lh_price"]
 
-      pivots_now = extract_3l3r_pivots(w_highs, w_lows, w_idx - 1)
-      post_higher_shs = [
-          x[3] for x in pivots_now if x[2] == "H" and x[0] > c_idx and x[3] > c_price
-      ]
-
-      bos_done = False
-      if post_higher_shs:
-        first_bos_lvl = min(post_higher_shs)
-        for k in range(c_idx + 1, w_idx):
-          if float(w_closes[k]) > first_bos_lvl:
-            bos_done = True
-            break
-
-      if bos_done or not post_higher_shs:
+      # Trade ONLY if BOS has NOT happened yet up to `w_idx`
+      if has_bos_happened(w_highs, w_lows, w_closes, c_idx, c_price, w_idx):
         continue
 
-      entry_price = round(float(min(post_higher_shs)), 2)
+      entry_price = c_price
       crossed = (
           (
               float(w_closes[w_idx - 1]) <= entry_price
@@ -343,7 +356,7 @@ t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_recent_choch_no_bos_symbol(sym))
+  all_rows.extend(backtest_trade_only_before_bos(sym))
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
@@ -381,7 +394,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" RECENT WEEKLY CHOCH (ONLY IF NO BOS YET) BACKTEST")
+  print(" TRADE ONLY WHEN BOS HAS NOT HAPPENED YET BACKTEST")
   print("===========================================================")
   print(
       f" 1:2 RR OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_rr}% |"
@@ -421,7 +434,7 @@ if all_rows:
     )
     ws.clear()
     ws.append_row([
-        "RECENT WK 3L+3R CHOCH (ONLY IF NO BOS YET) |"
+        "TRADE ONLY WHEN BOS HAS NOT HAPPENED YET |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
@@ -430,5 +443,4 @@ if all_rows:
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Is rule ke hisaab se koi trade nahi mili.")
-    
+  print("⚠️ Is strict rule ke hisaab se koi trade nahi mili.")
