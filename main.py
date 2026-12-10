@@ -12,17 +12,17 @@ IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 MAX_RISK_PCT = 0.12
 MIN_TURNOVER = 40_000_000      # ₹4 Cr minimum 20D avg turnover
-BREAK_MODE = "close"           # "close" or "high"
 RR_RATIO = 2.0
 FIXED_TARGET_PCTS = [4.0, 6.0, 8.0]
 
 LEFT_BARS = 3
 RIGHT_BARS = 3
 
-TAB_NAME = "WK_TRADE_ONLY_IF_NO_BOS_BT"
+TAB_NAME = "WK_LIVE_MATCHED_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: TRADE ONLY WHEN BOS HAS NOT HAPPENED YET ==="
+    "=== CTD_SNIPER BACKTEST: LIVE-MATCHED ENTRY (CLOSED BAR SETUP -> NEXT"
+    " BAR GTT TRIGGER) ==="
 )
 
 NON_STOCK_KEYWORDS = (
@@ -165,28 +165,21 @@ def get_all_choch_events(
   return choch_events
 
 
-def has_bos_happened(
+def has_bearish_bos(
     highs: np.ndarray,
     lows: np.ndarray,
     closes: np.ndarray,
-    c_idx: int,
-    c_price: float,
+    start_idx: int,
     up_to_idx: int,
 ) -> bool:
-  """
-    Returns True if a post-CHoCH swing high has already been broken by close
-    after `c_idx` up to `up_to_idx`. Returns False if NO BOS has happened yet.
-    """
   pivots = extract_3l3r_pivots(highs, lows, max(0, up_to_idx - 1))
-  post_higher_shs = [
-      x[3] for x in pivots if x[2] == "H" and x[0] > c_idx and x[3] > c_price
-  ]
-  if not post_higher_shs:
+  swing_lows = [x[3] for x in pivots if x[2] == "L" and x[0] >= start_idx]
+  if not swing_lows:
     return False
 
-  first_bos_lvl = min(post_higher_shs)
-  for k in range(c_idx + 1, up_to_idx + 1):
-    if float(closes[k]) > first_bos_lvl:
+  bearish_bos_lvl = min(swing_lows)
+  for k in range(start_idx, up_to_idx + 1):
+    if float(closes[k]) < bearish_bos_lvl:
       return True
   return False
 
@@ -216,7 +209,7 @@ def simulate_fixed_pct(w_highs, w_lows, start_idx, entry_price, sl_price, tgt_pc
   return None
 
 
-def backtest_trade_only_before_bos(symbol: str):
+def backtest_live_matched_symbol(symbol: str):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -247,7 +240,7 @@ def backtest_trade_only_before_bos(symbol: str):
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
 
     df_w = resample_to_weekly(df_d)
-    if len(df_w) < LEFT_BARS + RIGHT_BARS + 6:
+    if len(df_w) < LEFT_BARS + RIGHT_BARS + 7:
       return rows
 
     w_opens = df_w["Open"].values.astype(float)
@@ -256,9 +249,10 @@ def backtest_trade_only_before_bos(symbol: str):
     w_closes = df_w["Close"].values.astype(float)
     w_dates = df_w.index
 
-    n_w = len(df_w)
+    # Last closed weekly bar index (exclude potentially unfinished trailing week)
+    n_w_closed = len(df_w) - 1
     all_choch = get_all_choch_events(
-        w_opens, w_highs, w_lows, w_closes, w_dates, n_w - 3
+        w_opens, w_highs, w_lows, w_closes, w_dates, n_w_closed - 2
     )
     if not all_choch:
       return rows
@@ -267,11 +261,13 @@ def backtest_trade_only_before_bos(symbol: str):
     d_to20 = df_d["Avg_Turnover_20D"].values.astype(float)
 
     last_exit_w_idx = -1
-    for w_idx in range(LEFT_BARS + RIGHT_BARS + 3, n_w - 2):
-      if w_idx <= last_exit_w_idx:
+
+    # Signal locked at closed bar `sig_idx`; GTT trigger checked on subsequent bars `trig_idx > sig_idx`
+    for sig_idx in range(LEFT_BARS + RIGHT_BARS + 3, n_w_closed - 2):
+      if sig_idx <= last_exit_w_idx:
         continue
 
-      prior_choch = [c for c in all_choch if c["choch_idx"] < w_idx]
+      prior_choch = [c for c in all_choch if c["choch_idx"] < sig_idx]
       if not prior_choch:
         continue
 
@@ -279,29 +275,32 @@ def backtest_trade_only_before_bos(symbol: str):
       c_idx = recent_choch["choch_idx"]
       c_price = recent_choch["lh_price"]
 
-      # Trade ONLY if BOS has NOT happened yet up to `w_idx`
-      if has_bos_happened(w_highs, w_lows, w_closes, c_idx, c_price, w_idx):
+      if has_bearish_bos(w_highs, w_lows, w_closes, c_idx + 1, sig_idx):
         continue
 
-      entry_price = c_price
-      crossed = (
-          (
-              float(w_closes[w_idx - 1]) <= entry_price
-              and float(w_closes[w_idx]) > entry_price
-          )
-          if BREAK_MODE == "close"
-          else (float(w_highs[w_idx]) >= entry_price)
-      )
-      if not crossed:
+      pivots_now = extract_3l3r_pivots(w_highs, w_lows, sig_idx - 1)
+      post_higher_shs = [
+          x[3] for x in pivots_now if x[2] == "H" and x[0] > c_idx and x[3] > c_price
+      ]
+      if not post_higher_shs:
         continue
 
-      entry_dt_obj = w_dates[w_idx]
-      d_pos = int(np.searchsorted(d_dates, entry_dt_obj, side="right")) - 1
+      bos_level = round(float(min(post_higher_shs)), 2)
+
+      # Only take setup if `bos_level` has NOT already been crossed on or before `sig_idx`
+      if float(w_highs[sig_idx]) >= bos_level or any(
+          float(w_closes[k]) > bos_level for k in range(c_idx + 1, sig_idx + 1)
+      ):
+        continue
+
+      sig_dt_obj = w_dates[sig_idx]
+      d_pos = int(np.searchsorted(d_dates, sig_dt_obj, side="right")) - 1
       if d_pos < LOOKBACK_20D - 1 or np.isnan(d_to20[d_pos]) or d_to20[d_pos] < MIN_TURNOVER:
         continue
 
-      sl_ref_low = float(np.min(w_lows[c_idx : w_idx + 1]))
-      sl_price = round(min(sl_ref_low, float(w_lows[w_idx])) * 0.995, 2)
+      entry_price = bos_level
+      sl_ref_low = float(np.min(w_lows[c_idx : sig_idx + 1]))
+      sl_price = round(min(sl_ref_low, float(w_lows[sig_idx])) * 0.995, 2)
       if sl_price >= entry_price:
         sl_price = round(entry_price * 0.95, 2)
 
@@ -309,8 +308,28 @@ def backtest_trade_only_before_bos(symbol: str):
       if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
         continue
 
+      # Simulate GTT trigger after signal lock (`trig_idx > sig_idx`)
+      entry_w_idx = None
+      for trig_idx in range(sig_idx + 1, n_w_closed):
+        if trig_idx <= last_exit_w_idx:
+          continue
+        # If SL is breached before GTT entry triggers, setup becomes invalid
+        if float(w_lows[trig_idx]) <= sl_price:
+          break
+        if float(w_highs[trig_idx]) >= entry_price:
+          entry_w_idx = trig_idx
+          break
+
+      if entry_w_idx is None:
+        continue
+
       rr_sim = simulate_rr_trade(
-          w_highs, w_lows, w_dates, w_idx, entry_price, sl_price
+          w_highs[:n_w_closed],
+          w_lows[:n_w_closed],
+          w_dates[:n_w_closed],
+          entry_w_idx,
+          entry_price,
+          sl_price,
       )
       if rr_sim is None:
         continue
@@ -320,18 +339,22 @@ def backtest_trade_only_before_bos(symbol: str):
       pct_outcomes = {}
       for pct in FIXED_TARGET_PCTS:
         p_sim = simulate_fixed_pct(
-            w_highs, w_lows, w_idx, entry_price, sl_price, pct
+            w_highs[:n_w_closed],
+            w_lows[:n_w_closed],
+            entry_w_idx,
+            entry_price,
+            sl_price,
+            pct,
         )
         pct_outcomes[pct] = p_sim[0] if p_sim else "OPEN"
 
-      entry_dt_str = entry_dt_obj.strftime("%Y-%m-%d")
+      entry_dt_str = w_dates[entry_w_idx].strftime("%Y-%m-%d")
       rows.append([
           sym_clean,
           entry_dt_str[:4],
           recent_choch["choch_dt"].strftime("%Y-%m-%d"),
           recent_choch["lh_price"],
-          recent_choch["ll_price"],
-          w_idx - c_idx,
+          w_dates[sig_idx].strftime("%Y-%m-%d"),
           entry_price,
           entry_dt_str,
           exit_dt_str,
@@ -356,7 +379,7 @@ t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_trade_only_before_bos(sym))
+  all_rows.extend(backtest_live_matched_symbol(sym))
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
@@ -371,8 +394,7 @@ if all_rows:
       "Year",
       "Recent_CHoCH_Date",
       "CHoCH_LH_Level",
-      "CHoCH_LL_Level",
-      "Wks_After_CHoCH",
+      "Signal_Lock_Week",
       "Entry_Price",
       "Entry_Week",
       "Exit_Week",
@@ -394,7 +416,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" TRADE ONLY WHEN BOS HAS NOT HAPPENED YET BACKTEST")
+  print(" LIVE-MATCHED WEEKLY SWING BACKTEST")
   print("===========================================================")
   print(
       f" 1:2 RR OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_rr}% |"
@@ -430,11 +452,11 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 17)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 16)
     )
     ws.clear()
     ws.append_row([
-        "TRADE ONLY WHEN BOS HAS NOT HAPPENED YET |"
+        "LIVE-MATCHED WK SWING BACKTEST |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
@@ -443,4 +465,5 @@ if all_rows:
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Is strict rule ke hisaab se koi trade nahi mili.")
+  print("⚠️ Is rule ke hisaab se koi trade nahi mili.")
+    
