@@ -1,6 +1,7 @@
 from datetime import datetime
 import json
 import os
+import time
 import gspread
 import numpy as np
 import pandas as pd
@@ -21,8 +22,8 @@ RIGHT_BARS = 3
 TAB_NAME = "WK_RECENT_CHOCH_NOBOS_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: MOST RECENT WEEKLY 3L+3R CHOCH (ONLY IF NO BOS"
-    " YET) ==="
+    "=== CTD_SNIPER BACKTEST (FAST): MOST RECENT WEEKLY 3L+3R CHOCH (ONLY IF"
+    " NO BOS YET) ==="
 )
 
 NON_STOCK_KEYWORDS = (
@@ -71,14 +72,26 @@ try:
   STOCKS = list(
       dict.fromkeys([s.strip().upper() for s in raw if is_equity_stock(s)])
   )
-  print(f"✅ Loaded {len(STOCKS)} equity stocks.")
+  print(f"✅ Loaded {len(STOCKS)} equity stocks.", flush=True)
 except Exception as e:
-  print(f"❌ Google Sheet Connection Error: {e}")
+  print(f"❌ Google Sheet Connection Error: {e}", flush=True)
   STOCKS = []
 
 
+def resample_to_weekly(df_d: pd.DataFrame) -> pd.DataFrame:
+  agg = {
+      "Open": "first",
+      "High": "max",
+      "Low": "min",
+      "Close": "last",
+      "Volume": "sum",
+  }
+  df_w = df_d.resample("W-FRI").agg(agg)
+  df_w.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
+  return df_w
+
+
 def extract_3l3r_pivots(highs: np.ndarray, lows: np.ndarray, up_to_idx: int):
-  """Extracts strict 3L + 3R swing highs and lows confirmed by `up_to_idx`."""
   pivots = []
   max_pivot_idx = up_to_idx - RIGHT_BARS
   if max_pivot_idx < LEFT_BARS:
@@ -99,25 +112,18 @@ def extract_3l3r_pivots(highs: np.ndarray, lows: np.ndarray, up_to_idx: int):
   return pivots
 
 
-def get_most_recent_choch_without_bos(df_w: pd.DataFrame, target_idx: int):
-  """
-    Picks ONLY the most recent Weekly 3L+3R bullish CHoCH up to `target_idx`,
-    and returns it ONLY if NO subsequent BOS (break above a post-CHoCH higher
-    swing high) has happened prior to `target_idx`.
-    """
-  if df_w is None or df_w.empty or target_idx < LEFT_BARS + RIGHT_BARS + 4:
-    return None
-
-  opens = df_w["Open"].values.astype(float)
-  highs = df_w["High"].values.astype(float)
-  lows = df_w["Low"].values.astype(float)
-  closes = df_w["Close"].values.astype(float)
-  dates = df_w.index
-
+def get_all_choch_events(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    dates: pd.DatetimeIndex,
+    max_idx: int,
+):
   choch_events = []
   last_lh_key = None
 
-  for idx in range(LEFT_BARS + RIGHT_BARS + 3, target_idx + 1):
+  for idx in range(LEFT_BARS + RIGHT_BARS + 3, max_idx + 1):
     pivots = extract_3l3r_pivots(highs, lows, idx - 1)
     sh_pivots = [x for x in pivots if x[2] == "H"]
     sl_pivots = [x for x in pivots if x[2] == "L"]
@@ -157,37 +163,7 @@ def get_most_recent_choch_without_bos(df_w: pd.DataFrame, target_idx: int):
             "ll_price": round(ll_price, 2),
         })
 
-  if not choch_events:
-    return None
-
-  # Strictly take ONLY the most recent CHoCH event
-  recent_choch = choch_events[-1]
-  c_idx = recent_choch["choch_idx"]
-  c_price = recent_choch["lh_price"]
-
-  # Check if any BOS occurred after `c_idx` (before `target_idx`)
-  pivots_now = extract_3l3r_pivots(highs, lows, max(0, target_idx - 1))
-  post_higher_shs = [
-      x[3] for x in pivots_now if x[2] == "H" and x[0] > c_idx and x[3] > c_price
-  ]
-
-  if post_higher_shs:
-    first_bos_lvl = min(post_higher_shs)
-    for k in range(c_idx + 1, target_idx):
-      if float(closes[k]) > first_bos_lvl:
-        return None  # BOS already happened; this CHoCH is no longer active
-
-  return recent_choch
-
-
-def get_daily_turnover_on_or_before(df_d: pd.DataFrame, target_dt):
-  if df_d is None or df_d.empty:
-    return None
-  sub = df_d[df_d.index <= target_dt]
-  if len(sub) < LOOKBACK_20D:
-    return None
-  val = float(sub["Avg_Turnover_20D"].iloc[-1])
-  return None if np.isnan(val) else val
+  return choch_events
 
 
 def simulate_rr_trade(w_highs, w_lows, w_dates, start_idx, entry_price, sl_price):
@@ -229,72 +205,72 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
         progress=False,
         threads=False,
     )
-    df_w = yf.download(
-        ticker,
-        start="2014-01-01",
-        interval="1wk",
-        auto_adjust=False,
-        progress=False,
-        threads=False,
-    )
-
-    if df_d is None or df_d.empty or df_w is None or df_w.empty:
+    if df_d is None or df_d.empty:
       return rows
 
     if isinstance(df_d.columns, pd.MultiIndex):
       df_d.columns = df_d.columns.get_level_values(0)
-    if isinstance(df_w.columns, pd.MultiIndex):
-      df_w.columns = df_w.columns.get_level_values(0)
 
     df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
-    df_w.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
-
     if df_d.index.tz is not None:
       df_d.index = df_d.index.tz_localize(None)
-    if df_w.index.tz is not None:
-      df_w.index = df_w.index.tz_localize(None)
 
-    if len(df_w) < LEFT_BARS + RIGHT_BARS + 6 or len(df_d) < LOOKBACK_20D + 10:
+    if len(df_d) < LOOKBACK_20D + 40:
       return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
 
+    df_w = resample_to_weekly(df_d)
+    if len(df_w) < LEFT_BARS + RIGHT_BARS + 6:
+      return rows
+
+    w_opens = df_w["Open"].values.astype(float)
     w_highs = df_w["High"].values.astype(float)
     w_lows = df_w["Low"].values.astype(float)
     w_closes = df_w["Close"].values.astype(float)
     w_dates = df_w.index
 
     n_w = len(df_w)
+    all_choch = get_all_choch_events(
+        w_opens, w_highs, w_lows, w_closes, w_dates, n_w - 3
+    )
+    if not all_choch:
+      return rows
+
+    d_dates = df_d.index
+    d_to20 = df_d["Avg_Turnover_20D"].values.astype(float)
+
     last_exit_w_idx = -1
-    w_idx = LEFT_BARS + RIGHT_BARS + 3
-
-    while w_idx < n_w - 2:
+    for w_idx in range(LEFT_BARS + RIGHT_BARS + 3, n_w - 2):
       if w_idx <= last_exit_w_idx:
-        w_idx += 1
         continue
 
-      recent_choch = get_most_recent_choch_without_bos(df_w, w_idx)
-      if recent_choch is None:
-        w_idx += 1
+      prior_choch = [c for c in all_choch if c["choch_idx"] < w_idx]
+      if not prior_choch:
         continue
 
+      recent_choch = prior_choch[-1]
       c_idx = recent_choch["choch_idx"]
-      if w_idx <= c_idx:
-        w_idx += 1
-        continue
+      c_price = recent_choch["lh_price"]
 
       pivots_now = extract_3l3r_pivots(w_highs, w_lows, w_idx - 1)
-      post_shs = [
-          x[3]
-          for x in pivots_now
-          if x[2] == "H" and x[0] > c_idx and x[3] > recent_choch["lh_price"]
+      post_higher_shs = [
+          x[3] for x in pivots_now if x[2] == "H" and x[0] > c_idx and x[3] > c_price
       ]
-      if not post_shs:
-        w_idx += 1
+
+      bos_done = False
+      if post_higher_shs:
+        first_bos_lvl = min(post_higher_shs)
+        for k in range(c_idx + 1, w_idx):
+          if float(w_closes[k]) > first_bos_lvl:
+            bos_done = True
+            break
+
+      if bos_done or not post_higher_shs:
         continue
 
-      entry_price = round(float(min(post_shs)), 2)
+      entry_price = round(float(min(post_higher_shs)), 2)
       crossed = (
           (
               float(w_closes[w_idx - 1]) <= entry_price
@@ -304,13 +280,11 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
           else (float(w_highs[w_idx]) >= entry_price)
       )
       if not crossed:
-        w_idx += 1
         continue
 
       entry_dt_obj = w_dates[w_idx]
-      avg_to = get_daily_turnover_on_or_before(df_d, entry_dt_obj)
-      if avg_to is None or avg_to < MIN_TURNOVER:
-        w_idx += 1
+      d_pos = int(np.searchsorted(d_dates, entry_dt_obj, side="right")) - 1
+      if d_pos < LOOKBACK_20D - 1 or np.isnan(d_to20[d_pos]) or d_to20[d_pos] < MIN_TURNOVER:
         continue
 
       sl_ref_low = float(np.min(w_lows[c_idx : w_idx + 1]))
@@ -320,14 +294,12 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
 
       risk_pts = entry_price - sl_price
       if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
-        w_idx += 1
         continue
 
       rr_sim = simulate_rr_trade(
           w_highs, w_lows, w_dates, w_idx, entry_price, sl_price
       )
       if rr_sim is None:
-        w_idx += 1
         continue
 
       res_1_2, pnl_1_2, exit_dt_str, tp_1_2, ex_idx = rr_sim
@@ -360,7 +332,6 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
       ])
 
       last_exit_w_idx = ex_idx
-      w_idx = ex_idx + 1
 
     return rows
   except Exception:
@@ -368,8 +339,18 @@ def backtest_recent_choch_no_bos_symbol(symbol: str):
 
 
 all_rows = []
-for sym in STOCKS:
+t0 = time.time()
+total_stocks = len(STOCKS)
+
+for i, sym in enumerate(STOCKS, start=1):
   all_rows.extend(backtest_recent_choch_no_bos_symbol(sym))
+  if i % 50 == 0 or i == total_stocks:
+    elapsed = round(time.time() - t0, 1)
+    print(
+        f"⏳ Progress: {i}/{total_stocks} stocks | Trades found: {len(all_rows)}"
+        f" | Elapsed: {elapsed}s",
+        flush=True,
+    )
 
 if all_rows:
   cols = [
