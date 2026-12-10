@@ -12,7 +12,8 @@ IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 MAX_RISK_PCT = 0.12
 MIN_TURNOVER = 40_000_000      # ₹4 Cr minimum 20D avg turnover
-RETEST_BAND_PCT = 0.02         # Pullback within 2% around CHoCH LH level
+RETEST_BAND_PCT = 0.015        # Retest band around CHoCH LH level
+MAX_GAP_CHASE_PCT = 0.015      # Skip if next day opens >1.5% above entry
 FIXED_TARGET_PCT = 4.0
 EXTRA_TARGET_PCTS = [6.0, 8.0]
 RR_RATIO = 2.0
@@ -20,9 +21,9 @@ RR_RATIO = 2.0
 LEFT_BARS = 3
 RIGHT_BARS = 3
 
-TAB_NAME = "WK_CHOCH_RETEST_4PCT_BT"
+TAB_NAME = "WK_CHOCH_LIVE_EOD_BT"
 
-print("=== CTD_SNIPER BACKTEST: WEEKLY CHoCH -> EOD RETEST + VOLUME -> 4% TARGET ===")
+print("=== CTD_SNIPER BACKTEST: LIVE EOD SCAN + NEXT-DAY EXECUTION ===")
 
 NON_STOCK_KEYWORDS = (
     "BEES",
@@ -189,7 +190,7 @@ def simulate_rr_trade(d_highs, d_lows, d_dates, start_idx, entry_price, sl_price
   return None
 
 
-def backtest_choch_retest_eod(symbol: str):
+def backtest_live_eod_choch(symbol: str):
   rows = []
   try:
     sym_clean = clean_symbol(symbol)
@@ -253,14 +254,14 @@ def backtest_choch_retest_eod(symbol: str):
       ll_price = ch["ll_price"]
 
       start_d_idx = int(np.searchsorted(d_dates, choch_dt, side="right"))
-      if start_d_idx < LOOKBACK_20D + 2 or start_d_idx >= len(df_d) - 3:
+      if start_d_idx < LOOKBACK_20D + 2 or start_d_idx >= len(df_d) - 4:
         continue
 
       retest_seen = False
       retest_low = None
-      retest_vol_low = None
 
-      for d_idx in range(start_d_idx, len(df_d) - 2):
+      # Signal generated at EOD `d_idx`; execution starts next trading day `d_idx + 1`
+      for d_idx in range(start_d_idx, len(df_d) - 3):
         if d_idx <= last_exit_d_idx:
           continue
 
@@ -278,47 +279,42 @@ def backtest_choch_retest_eod(symbol: str):
               if retest_low is None
               else min(retest_low, float(d_lows[d_idx]))
           )
-          retest_vol_low = (
-              float(d_vols[d_idx])
-              if retest_vol_low is None
-              else min(retest_vol_low, float(d_vols[d_idx]))
-          )
           continue
 
         if retest_seen and retest_low is not None:
-          eod_bounce = (
+          eod_signal = (
               float(d_closes[d_idx]) > lh_price
               and float(d_closes[d_idx]) > float(d_opens[d_idx])
               and float(d_closes[d_idx - 1]) <= upper_band
           )
-          if not eod_bounce:
+          if not eod_signal:
             continue
 
-          if (
-              np.isnan(d_to20[d_idx])
-              or np.isnan(d_vol20[d_idx])
-              or d_to20[d_idx] < MIN_TURNOVER
-          ):
+          if np.isnan(d_to20[d_idx]) or d_to20[d_idx] < MIN_TURNOVER:
             continue
 
-          vol_dryup_ok = (
-              retest_vol_low is not None and retest_vol_low <= d_vol20[d_idx] * 1.15
-          )
-          vol_bounce_ok = d_vols[d_idx] >= d_vol20[d_idx] * 0.85
-          if not (vol_dryup_ok and vol_bounce_ok):
+          # Next trading day realistic fill check (no hindsight on signal day)
+          exec_idx = d_idx + 1
+          next_open = float(d_opens[exec_idx])
+          signal_close = float(d_closes[d_idx])
+
+          if next_open > signal_close * (1.0 + MAX_GAP_CHASE_PCT):
             continue
 
-          entry_price = round(float(d_closes[d_idx]), 2)
+          entry_price = round(next_open, 2)
           sl_price = round(min(retest_low, float(d_lows[d_idx])) * 0.995, 2)
           if sl_price >= entry_price:
             sl_price = round(entry_price * 0.96, 2)
+
+          if next_open <= sl_price:
+            continue
 
           risk_pts = entry_price - sl_price
           if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
             continue
 
           sim_4 = simulate_fixed_pct(
-              d_highs, d_lows, d_idx + 1, entry_price, sl_price, FIXED_TARGET_PCT
+              d_highs, d_lows, exec_idx, entry_price, sl_price, FIXED_TARGET_PCT
           )
           if sim_4 is None:
             continue
@@ -328,23 +324,25 @@ def backtest_choch_retest_eod(symbol: str):
           extra_res = {}
           for ep in EXTRA_TARGET_PCTS:
             sp = simulate_fixed_pct(
-                d_highs, d_lows, d_idx + 1, entry_price, sl_price, ep
+                d_highs, d_lows, exec_idx, entry_price, sl_price, ep
             )
             extra_res[ep] = sp[0] if sp else "OPEN"
 
           rr_sim = simulate_rr_trade(
-              d_highs, d_lows, d_dates, d_idx + 1, entry_price, sl_price
+              d_highs, d_lows, d_dates, exec_idx, entry_price, sl_price
           )
           res_rr = rr_sim[0] if rr_sim else "OPEN"
           pnl_rr = rr_sim[1] if rr_sim else 0.0
 
-          entry_dt_str = d_dates[d_idx].strftime("%Y-%m-%d")
+          sig_dt_str = d_dates[d_idx].strftime("%Y-%m-%d")
+          exec_dt_str = d_dates[exec_idx].strftime("%Y-%m-%d")
           rows.append([
               sym_clean,
-              entry_dt_str[:4],
+              exec_dt_str[:4],
               choch_dt.strftime("%Y-%m-%d"),
               lh_price,
-              entry_dt_str,
+              sig_dt_str,
+              exec_dt_str,
               entry_price,
               sl_price,
               round(d_to20[d_idx] / 10_000_000, 2),
@@ -360,7 +358,6 @@ def backtest_choch_retest_eod(symbol: str):
           last_exit_d_idx = ex_4_idx
           retest_seen = False
           retest_low = None
-          retest_vol_low = None
 
     return rows
   except Exception:
@@ -372,7 +369,7 @@ t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  all_rows.extend(backtest_choch_retest_eod(sym))
+  all_rows.extend(backtest_live_eod_choch(sym))
   if i % 50 == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
@@ -387,7 +384,8 @@ if all_rows:
       "Year",
       "WK_CHoCH_Date",
       "CHoCH_LH_Level",
-      "EOD_Entry_Date",
+      "EOD_Signal_Date",
+      "Live_Exec_Date",
       "Entry_Price",
       "SL_Price",
       "TO20_Cr",
@@ -409,7 +407,7 @@ if all_rows:
   avg_yr = round(tot / num_years, 1)
 
   print("\n===========================================================")
-  print(" WEEKLY CHoCH -> EOD RETEST + VOLUME -> 4% TARGET BACKTEST")
+  print(" LIVE EOD SCAN + NEXT-DAY EXECUTION BACKTEST")
   print("===========================================================")
   print(
       f" 4% TARGET OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_4}% |"
@@ -437,11 +435,11 @@ if all_rows:
     ws = (
         sh.worksheet(TAB_NAME)
         if TAB_NAME in titles
-        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 16)
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 17)
     )
     ws.clear()
     ws.append_row([
-        "WK CHoCH -> EOD RETEST + VOLUME -> 4% TARGET |"
+        "LIVE EOD SCAN + NEXT-DAY EXECUTION |"
         f" {datetime.now(IST).strftime('%d-%b-%Y')}"
     ])
     ws.append_row(cols)
@@ -450,5 +448,4 @@ if all_rows:
   except Exception as e:
     print(f"❌ Sheet update error: {e}")
 else:
-  print("⚠️ Is rule ke hisaab se koi trade nahi mili.")
-    
+  print("⚠️ Is realistic EOD + next-day rule ke hisaab se koi trade nahi mili.")
