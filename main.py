@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import gspread
@@ -9,20 +9,26 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
+EMA_LEN = 20
+CONS_MIN_BARS = 4
+CONS_LOOKBACK = 8
+CONS_MAX_RANGE_PCT = 0.12
 VOL_10D_LOOKBACK = 10
-VOL_RECENCY_BARS = 5       # Kitne recent daily bars ke andar 10D max vol spike valid maana jayega
+VOL_RECENT_WINDOW = 10       # Last 10 trading days window for 10D max volume spike
 MAX_RISK_PCT = 0.12
-MIN_TURNOVER = 40_000_000  # ₹4 Cr minimum 20D avg turnover
-FIXED_TARGET_PCT = 4.0     # 4% milestone lock target
-TRAIL_START_PCT = 4.0
-TRAIL_LOCK_OFFSET = 2.0
+MIN_TURNOVER = 40_000_000    # ₹4 Cr minimum 20D avg turnover
+RR_RATIO = 2.0
+FIXED_TARGET_PCTS = [4.0, 6.0, 8.0]
 
 LEFT_BARS = 3
 RIGHT_BARS = 3
 
-TAB_1_CHOCH = "CHoCH_Done"
-TAB_2_VOL = "Vol_10D_Break"
-TAB_3_READY = "Ready_For_Tomorrow"
+TAB_NAME = "WK_CHOCH_D20EMA_VOL10D_BT"
+
+print(
+    "=== CTD_SNIPER BACKTEST: WEEKLY 3L+3R CHOCH -> DAILY 20 EMA CONSOLIDATION"
+    " -> 10D MAX VOL SPIKE ==="
+)
 
 NON_STOCK_KEYWORDS = (
     "BEES",
@@ -77,7 +83,7 @@ except Exception as e:
 
 
 def extract_3l3r_pivots(highs: np.ndarray, lows: np.ndarray, up_to_idx: int):
-  """Extracts strict 3L + 3R swing highs and lows already confirmed by `up_to_idx`."""
+  """Extracts strict 3L + 3R swing highs and lows confirmed by `up_to_idx`."""
   pivots = []
   max_pivot_idx = up_to_idx - RIGHT_BARS
   if max_pivot_idx < LEFT_BARS:
@@ -98,20 +104,22 @@ def extract_3l3r_pivots(highs: np.ndarray, lows: np.ndarray, up_to_idx: int):
   return pivots
 
 
-def get_confirmed_3l3r_weekly_setup(df_w: pd.DataFrame):
+def get_weekly_3l3r_bullish_choch_events(df_w: pd.DataFrame):
   """
-    Finds latest confirmed 3L+3R Weekly Swing High setup:
-    1. Confirmed 3L+3R Swing High `h_idx` (`h_idx + 3 <= last_w_idx`).
-    2. Prior confirmed 3L+3R highs & lows show LL + LH context.
-    3. Last selling candle (`Close < Open`) around `h_idx` had its Low broken
-       by a subsequent confirmed candle (`conf_idx`).
+    Finds confirmed Weekly 3L+3R bullish CHoCH events without look-ahead:
+    1. Confirmed 3L+3R LH + LL structure up to `w_idx - 1`.
+    2. Last selling candle (`Close < Open`) around LH had its Low broken.
+    3. Weekly candle `w_idx` closes above `lh_price` (`closes[w_idx] > lh_price`
+       and `closes[w_idx - 1] <= lh_price`).
+    Returns list of dicts with `choch_dt`, `lh_price`, `ll_price`, `breakout_lvl`, `w_idx`.
     """
+  events = []
   if df_w is None or df_w.empty:
-    return None
+    return events
 
-  n_p = len(df_w)
-  if n_p < LEFT_BARS + RIGHT_BARS + 4:
-    return None
+  n_w = len(df_w)
+  if n_w < LEFT_BARS + RIGHT_BARS + 5:
+    return events
 
   opens = df_w["Open"].values.astype(float)
   highs = df_w["High"].values.astype(float)
@@ -119,23 +127,27 @@ def get_confirmed_3l3r_weekly_setup(df_w: pd.DataFrame):
   closes = df_w["Close"].values.astype(float)
   dates = df_w.index
 
-  pivots = extract_3l3r_pivots(highs, lows, n_p - 1)
-  sh_pivots = [x for x in pivots if x[2] == "H"]
-  sl_pivots = [x for x in pivots if x[2] == "L"]
+  last_event_lh = None
 
-  confirmed_setup = None
+  for w_idx in range(LEFT_BARS + RIGHT_BARS + 3, n_w - 2):
+    pivots = extract_3l3r_pivots(highs, lows, w_idx - 1)
+    sh_pivots = [x for x in pivots if x[2] == "H"]
+    sl_pivots = [x for x in pivots if x[2] == "L"]
 
-  for pos_h, (h_idx, h_conf_idx, _, sh_price) in enumerate(sh_pivots):
-    prior_hs = [x[3] for x in sh_pivots[:pos_h] if x[1] <= h_conf_idx]
-    prior_ls = [x[3] for x in sl_pivots if x[1] <= h_conf_idx and x[0] < h_idx]
-    if len(prior_hs) < 2 or len(prior_ls) < 2:
+    if len(sh_pivots) < 2 or len(sl_pivots) < 2:
       continue
 
-    if not (prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]):
+    prev_sh_idx, _, _, prev_sh = sh_pivots[-2]
+    lh_idx, lh_conf_idx, _, lh_price = sh_pivots[-1]
+
+    prev_sl_idx, _, _, prev_sl = sl_pivots[-2]
+    ll_idx, ll_conf_idx, _, ll_price = sl_pivots[-1]
+
+    if not (lh_price < prev_sh and ll_price < prev_sl and ll_idx > lh_idx):
       continue
 
     last_sell_idx = None
-    for s in range(h_idx, max(-1, h_idx - 5), -1):
+    for s in range(lh_idx, max(-1, lh_idx - 5), -1):
       if closes[s] < opens[s]:
         last_sell_idx = s
         break
@@ -143,39 +155,138 @@ def get_confirmed_3l3r_weekly_setup(df_w: pd.DataFrame):
       continue
 
     sell_low = float(lows[last_sell_idx])
+    if not any(float(lows[r]) < sell_low for r in range(lh_idx + 1, ll_idx + 1)):
+      continue
 
-    conf_idx = None
-    for p in range(h_idx + 1, n_p):
-      if float(closes[p]) < sell_low:
-        conf_idx = max(h_conf_idx, p)
-        break
+    if float(closes[w_idx - 1]) <= lh_price and float(closes[w_idx]) > lh_price:
+      if last_event_lh == (lh_idx, round(lh_price, 2)):
+        continue
+      last_event_lh = (lh_idx, round(lh_price, 2))
 
-    if conf_idx is not None and conf_idx <= n_p - 1:
-      sl_ref_low = float(np.min(lows[conf_idx : n_p]))
-      confirmed_setup = {
-          "sh_price": round(sh_price, 2),
-          "sh_date": dates[h_idx].strftime("%Y-%m-%d"),
-          "conf_date": dates[conf_idx].strftime("%Y-%m-%d"),
-          "conf_dt_obj": dates[conf_idx],
-          "sell_low": round(sell_low, 2),
-          "sl_ref_low": sl_ref_low,
-      }
+      # Next resistance swing high above lh_price if available, else lh_price * 1.03
+      higher_shs = [x[3] for x in sh_pivots if x[3] > lh_price * 1.01]
+      entry_lvl = (
+          round(float(min(higher_shs)), 2)
+          if higher_shs
+          else round(lh_price * 1.02, 2)
+      )
 
-  return confirmed_setup
+      events.append({
+          "w_idx": w_idx,
+          "choch_dt": dates[w_idx],
+          "lh_price": round(lh_price, 2),
+          "ll_price": round(ll_price, 2),
+          "entry_lvl": entry_lvl,
+      })
+
+  return events
 
 
-def scan_symbol_3tabs(symbol: str):
-  row_choch = None
-  row_vol = None
-  row_ready = None
+def has_20ema_consolidation_and_10d_vol_spike(
+    d_highs: np.ndarray,
+    d_lows: np.ndarray,
+    d_closes: np.ndarray,
+    d_vols: np.ndarray,
+    d_ema20: np.ndarray,
+    d_dates: pd.DatetimeIndex,
+    after_dt,
+    eval_idx: int,
+):
+  """
+    Checks from `after_dt` up to `eval_idx`:
+    1. Daily 20 EMA consolidation: at least CONS_MIN_BARS daily candles within
+       CONS_LOOKBACK bars ending at `eval_idx` (after `after_dt`) with range <= CONS_MAX_RANGE_PCT
+       and closes anchored around/above 20 EMA.
+    2. Within the last VOL_RECENT_WINDOW (10) trading days up to `eval_idx`, at least one
+       session has Volume > Max(previous 10 trading days volume).
+    """
+  # Find start index in daily bars strictly after `after_dt`
+  start_pos = int(np.searchsorted(d_dates, after_dt, side="right"))
+  if eval_idx - start_pos + 1 < CONS_MIN_BARS:
+    return False, None, None, None, None
 
+  win_start = max(start_pos, eval_idx - CONS_LOOKBACK + 1)
+  if eval_idx - win_start + 1 < CONS_MIN_BARS:
+    return False, None, None, None, None
+
+  seg_h = d_highs[win_start : eval_idx + 1]
+  seg_l = d_lows[win_start : eval_idx + 1]
+  seg_c = d_closes[win_start : eval_idx + 1]
+  seg_e = d_ema20[win_start : eval_idx + 1]
+
+  box_h = float(np.max(seg_h))
+  box_l = float(np.min(seg_l))
+  if box_l <= 0 or ((box_h - box_l) / box_l) > CONS_MAX_RANGE_PCT:
+    return False, None, None, None, None
+
+  ema_ok = np.all(
+      (seg_c >= seg_e * 0.95)
+      & (np.abs(seg_c - seg_e) / np.maximum(1e-6, seg_e) <= 0.07)
+  )
+  if not ema_ok:
+    return False, None, None, None, None
+
+  # Check 10-day max volume spike strictly within last VOL_RECENT_WINDOW (10) trading days
+  vol_scan_start = max(
+      max(VOL_10D_LOOKBACK, start_pos), eval_idx - VOL_RECENT_WINDOW + 1
+  )
+  if vol_scan_start > eval_idx:
+    return False, None, None, None, None
+
+  best_ratio = 0.0
+  best_vol_dt = None
+
+  for idx in range(vol_scan_start, eval_idx + 1):
+    prev_10 = d_vols[idx - VOL_10D_LOOKBACK : idx]
+    if len(prev_10) == VOL_10D_LOOKBACK and not np.any(np.isnan(prev_10)):
+      m10 = float(np.max(prev_10))
+      cur_v = float(d_vols[idx])
+      if m10 > 0 and cur_v > m10:
+        ratio = round(cur_v / m10, 2)
+        if ratio >= best_ratio:
+          best_ratio = ratio
+          best_vol_dt = d_dates[idx].strftime("%Y-%m-%d")
+
+  if best_vol_dt is None:
+    return False, None, None, None, None
+
+  return True, best_vol_dt, best_ratio, round(box_h, 2), round(box_l, 2)
+
+
+def simulate_rr_trade(w_highs, w_lows, w_dates, start_idx, entry_price, sl_price):
+  risk_pts = entry_price - sl_price
+  tp_price = round(entry_price + (RR_RATIO * risk_pts), 2)
+  for e in range(start_idx, len(w_highs)):
+    if float(w_lows[e]) <= sl_price:
+      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+      return "LOSS", pnl, w_dates[e].strftime("%Y-%m-%d"), tp_price, e
+    if float(w_highs[e]) >= tp_price:
+      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+      return "WIN", pnl, w_dates[e].strftime("%Y-%m-%d"), tp_price, e
+  return None
+
+
+def simulate_fixed_pct(w_highs, w_lows, start_idx, entry_price, sl_price, tgt_pct):
+  tp_price = round(entry_price * (1.0 + (tgt_pct / 100.0)), 2)
+  for e in range(start_idx, len(w_highs)):
+    if float(w_lows[e]) <= sl_price:
+      pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
+      return "LOSS", pnl
+    if float(w_highs[e]) >= tp_price:
+      pnl = round(((tp_price - entry_price) / entry_price) * 100.0, 2)
+      return "WIN", pnl
+  return None
+
+
+def backtest_concept_symbol(symbol: str):
+  rows = []
   try:
     sym_clean = clean_symbol(symbol)
     ticker = f"{sym_clean}.NS"
 
     df_d = yf.download(
         ticker,
-        period="1y",
+        start="2014-01-01",
         interval="1d",
         auto_adjust=False,
         progress=False,
@@ -183,7 +294,7 @@ def scan_symbol_3tabs(symbol: str):
     )
     df_w = yf.download(
         ticker,
-        period="3y",
+        start="2014-01-01",
         interval="1wk",
         auto_adjust=False,
         progress=False,
@@ -191,7 +302,7 @@ def scan_symbol_3tabs(symbol: str):
     )
 
     if df_d is None or df_d.empty or df_w is None or df_w.empty:
-      return None, None, None
+      return rows
 
     if isinstance(df_d.columns, pd.MultiIndex):
       df_d.columns = df_d.columns.get_level_values(0)
@@ -208,241 +319,224 @@ def scan_symbol_3tabs(symbol: str):
 
     if (
         len(df_w) < LEFT_BARS + RIGHT_BARS + 6
-        or len(df_d) < max(LOOKBACK_20D, VOL_10D_LOOKBACK) + 5
+        or len(df_d) < max(LOOKBACK_20D, EMA_LEN, VOL_10D_LOOKBACK) + 15
     ):
-      return None, None, None
+      return rows
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     df_d["Avg_Turnover_20D"] = df_d["Turnover"].rolling(window=LOOKBACK_20D).mean()
-    avg_to = float(df_d["Avg_Turnover_20D"].iloc[-1])
-    if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
-      return None, None, None
+    df_d["EMA_20"] = df_d["Close"].ewm(span=EMA_LEN, adjust=False).mean()
 
-    avg_to_cr = round(avg_to / 10_000_000.0, 2)
-    last_close = round(float(df_d["Close"].iloc[-1]), 2)
-
-    # --- STEP 1: 3L+3R Weekly CHoCH / Pullback Confirmed ---
-    setup = get_confirmed_3l3r_weekly_setup(df_w)
-    if setup is None:
-      return None, None, None
-
-    sh_price = setup["sh_price"]
-    sh_date = setup["sh_date"]
-    conf_date = setup["conf_date"]
-    sell_low = setup["sell_low"]
-    sl_ref_low = setup["sl_ref_low"]
-
-    # Skip if price has already broken far above SH (no longer pending CHoCH/GTT)
-    # Still list in Sheet 1 if within reasonable range or pending breakout
-    dist_to_sh_pct = round(((sh_price - last_close) / last_close) * 100.0, 2)
-
-    row_choch = [
-        sym_clean,
-        sh_date,
-        conf_date,
-        sell_low,
-        sh_price,
-        last_close,
-        dist_to_sh_pct,
-        avg_to_cr,
-        "3L3R_CHOCH_DONE",
-    ]
-
-    # --- STEP 2: Volume > 10-Day Max Volume (after pullback confirmation) ---
+    d_highs = df_d["High"].values.astype(float)
+    d_lows = df_d["Low"].values.astype(float)
+    d_closes = df_d["Close"].values.astype(float)
     d_vols = df_d["Volume"].values.astype(float)
+    d_ema20 = df_d["EMA_20"].values.astype(float)
+    d_to20 = df_d["Avg_Turnover_20D"].values.astype(float)
     d_dates = df_d.index
-    n_d = len(df_d)
 
-    vol_break_date = None
-    vol_ratio = 0.0
-    vol_val = 0
-    max10_val = 0
+    w_highs = df_w["High"].values.astype(float)
+    w_lows = df_w["Low"].values.astype(float)
+    w_dates = df_w.index
 
-    scan_start_d = max(VOL_10D_LOOKBACK, n_d - VOL_RECENCY_BARS)
-    for idx in range(scan_start_d, n_d):
-      if d_dates[idx] < setup["conf_dt_obj"]:
-        continue
-      prev_10_v = d_vols[idx - VOL_10D_LOOKBACK : idx]
-      if len(prev_10_v) == VOL_10D_LOOKBACK and not np.any(np.isnan(prev_10_v)):
-        m10 = float(np.max(prev_10_v))
-        cur_v = float(d_vols[idx])
-        if m10 > 0 and cur_v > m10:
-          ratio = round(cur_v / m10, 2)
-          if ratio >= vol_ratio:
-            vol_ratio = ratio
-            vol_break_date = d_dates[idx].strftime("%Y-%m-%d")
-            vol_val = int(cur_v)
-            max10_val = int(m10)
+    choch_events = get_weekly_3l3r_bullish_choch_events(df_w)
+    if not choch_events:
+      return rows
 
-    if vol_break_date is None:
-      return row_choch, None, None
+    last_exit_w_idx = -1
 
-    row_vol = [
-        sym_clean,
-        conf_date,
-        sh_price,
-        last_close,
-        vol_break_date,
-        vol_val,
-        max10_val,
-        vol_ratio,
-        avg_to_cr,
-        "10D_MAX_VOL_BROKEN",
-    ]
+    for ev in choch_events:
+      choch_w_idx = ev["w_idx"]
+      choch_dt = ev["choch_dt"]
+      entry_price = ev["entry_lvl"]
 
-    # --- STEP 3: Ready For Tomorrow (Entry_Price > Last_Close for GTT + SL/Risk check) ---
-    entry_price = sh_price
-    if not (entry_price > last_close):
-      return row_choch, row_vol, None
+      # Scan daily sessions starting from next week up to 6 weeks after weekly CHoCH
+      win_start_dt = choch_dt + timedelta(days=1)
+      win_end_dt = choch_dt + timedelta(days=45)
 
-    init_sl = round(sl_ref_low * 0.995, 2)
-    if init_sl >= entry_price:
-      init_sl = round(entry_price * 0.95, 2)
+      d_start = int(np.searchsorted(d_dates, win_start_dt, side="left"))
+      d_end = int(np.searchsorted(d_dates, win_end_dt, side="right")) - 1
 
-    risk_pct = ((entry_price - init_sl) / entry_price) * 100.0
-    if risk_pct <= 0 or (risk_pct / 100.0) > MAX_RISK_PCT:
-      return row_choch, row_vol, None
+      for d_idx in range(d_start, min(d_end + 1, len(d_dates) - 2)):
+        # Corresponding weekly candle index
+        w_pos = int(np.searchsorted(w_dates, d_dates[d_idx], side="right")) - 1
+        if w_pos <= choch_w_idx or w_pos <= last_exit_w_idx or w_pos >= len(w_dates) - 2:
+          continue
 
-    target_4pct_price = round(
-        entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2
-    )
-    trail_sl_at_4pct = round(
-        entry_price * (1.0 + ((TRAIL_START_PCT - TRAIL_LOCK_OFFSET) / 100.0)),
-        2,
-    )
+        avg_to = d_to20[d_idx]
+        if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
+          continue
 
-    row_ready = [
-        sym_clean,
-        sh_date,
-        conf_date,
-        vol_break_date,
-        vol_ratio,
-        last_close,
-        entry_price,
-        dist_to_sh_pct,
-        init_sl,
-        round(risk_pct, 2),
-        target_4pct_price,
-        trail_sl_at_4pct,
-        avg_to_cr,
-        "GTT_READY_TOMORROW",
-    ]
+        last_close = float(d_closes[d_idx])
+        # GTT validity: Entry_Price > Last_Close and price triggers on next/subsequent week
+        if not (entry_price > last_close):
+          continue
 
-    return row_choch, row_vol, row_ready
+        ok, vol_dt, vol_ratio, box_h, box_l = (
+            has_20ema_consolidation_and_10d_vol_spike(
+                d_highs,
+                d_lows,
+                d_closes,
+                d_vols,
+                d_ema20,
+                d_dates,
+                choch_dt,
+                d_idx,
+            )
+        )
+        if not ok:
+          continue
+
+        # Ensure entry level is crossed in subsequent weekly candles (`w_pos + 1` onward)
+        trigger_w_idx = None
+        for t_idx in range(w_pos + 1, len(w_highs) - 1):
+          if float(w_highs[t_idx]) >= entry_price:
+            trigger_w_idx = t_idx
+            break
+
+        if trigger_w_idx is None or trigger_w_idx <= last_exit_w_idx:
+          continue
+
+        sl_price = round(min(box_l, float(d_ema20[d_idx])) * 0.995, 2)
+        if sl_price >= entry_price:
+          sl_price = round(entry_price * 0.95, 2)
+
+        risk_pts = entry_price - sl_price
+        if risk_pts <= 0 or (risk_pts / entry_price) > MAX_RISK_PCT:
+          continue
+
+        rr_sim = simulate_rr_trade(
+            w_highs, w_lows, w_dates, trigger_w_idx, entry_price, sl_price
+        )
+        if rr_sim is None:
+          continue
+
+        res_1_2, pnl_1_2, exit_dt_str, tp_1_2, ex_idx = rr_sim
+
+        pct_outcomes = {}
+        for pct in FIXED_TARGET_PCTS:
+          p_sim = simulate_fixed_pct(
+              w_highs, w_lows, trigger_w_idx, entry_price, sl_price, pct
+          )
+          pct_outcomes[pct] = p_sim[0] if p_sim else "OPEN"
+
+        entry_dt_str = w_dates[trigger_w_idx].strftime("%Y-%m-%d")
+        rows.append([
+            sym_clean,
+            entry_dt_str[:4],
+            choch_dt.strftime("%Y-%m-%d"),
+            ev["lh_price"],
+            ev["ll_price"],
+            box_l,
+            box_h,
+            vol_dt,
+            vol_ratio,
+            round(last_close, 2),
+            entry_price,
+            entry_dt_str,
+            exit_dt_str,
+            sl_price,
+            tp_1_2,
+            res_1_2,
+            pnl_1_2,
+            pct_outcomes.get(4.0, "OPEN"),
+            pct_outcomes.get(6.0, "OPEN"),
+            pct_outcomes.get(8.0, "OPEN"),
+        ])
+
+        last_exit_w_idx = ex_idx
+        break
+
+    return rows
   except Exception:
-    return None, None, None
+    return []
 
 
-choch_list = []
-vol_list = []
-ready_list = []
-
+all_rows = []
 for sym in STOCKS:
-  r1, r2, r3 = scan_symbol_3tabs(sym)
-  if r1:
-    choch_list.append(r1)
-  if r2:
-    vol_list.append(r2)
-  if r3:
-    ready_list.append(r3)
+  all_rows.extend(backtest_concept_symbol(sym))
 
-# Sort Ready_For_Tomorrow by closest to GTT trigger (`Upside_To_Entry_%` ascending)
-ready_list.sort(key=lambda x: x[7])
-
-print(
-    f"\n✅ 1) {TAB_1_CHOCH}: {len(choch_list)} | 2) {TAB_2_VOL}: {len(vol_list)}"
-    f" | 3) {TAB_3_READY}: {len(ready_list)}"
-)
-
-now_str = datetime.now(IST).strftime("%d-%b-%Y %H:%M IST")
-
-try:
-  titles = [x.title for x in sh.worksheets()]
-
-  # 1st Sheet: CHoCH_Done
-  ws1 = (
-      sh.worksheet(TAB_1_CHOCH)
-      if TAB_1_CHOCH in titles
-      else sh.add_worksheet(TAB_1_CHOCH, max(2500, len(choch_list) + 20), 10)
-  )
-  ws1.clear()
-  ws1.append_row(
-      [f"SHEET 1: 3L+3R WEEKLY CHOCH / PULLBACK DONE | Updated: {now_str}"]
-  )
-  ws1.append_row([
+if all_rows:
+  cols = [
       "Symbol",
-      "Swing_High_Date",
-      "Pullback_Conf_Date",
-      "Sell_Candle_Low",
-      "Conf_Wk_Swing_High",
-      "Last_Close",
-      "Upside_To_SH_%",
-      "Avg_Turnover_20D_Cr",
-      "Status",
-  ])
-  if choch_list:
-    ws1.append_rows(choch_list, value_input_option="USER_ENTERED")
+      "Year",
+      "Wk_CHoCH_Date",
+      "LH_Level",
+      "LL_Level",
+      "D_Cons_Low",
+      "D_Cons_High",
+      "Vol10D_Spike_Date",
+      "Vol_vs_10DMax_x",
+      "Signal_Close",
+      "Entry_Price",
+      "Entry_Week",
+      "Exit_Week",
+      "SL_Price",
+      "TP_1_2RR",
+      "Result_1_2RR",
+      "PnL_1_2RR_%",
+      "Tgt_4Pct_Res",
+      "Tgt_6Pct_Res",
+      "Tgt_8Pct_Res",
+  ]
+  df_all = pd.DataFrame(all_rows, columns=cols)
 
-  # 2nd Sheet: Vol_10D_Break
-  ws2 = (
-      sh.worksheet(TAB_2_VOL)
-      if TAB_2_VOL in titles
-      else sh.add_worksheet(TAB_2_VOL, max(2500, len(vol_list) + 20), 11)
-  )
-  ws2.clear()
-  ws2.append_row([
-      "SHEET 2: CHOCH DONE + VOLUME > 10D MAX VOLUME | Updated:"
-      f" {now_str}"
-  ])
-  ws2.append_row([
-      "Symbol",
-      "Pullback_Conf_Date",
-      "Conf_Wk_Swing_High",
-      "Last_Close",
-      "Vol_Break_Date",
-      "Break_Volume",
-      "Prev_10D_Max_Vol",
-      "Vol_Ratio_x",
-      "Avg_Turnover_20D_Cr",
-      "Status",
-  ])
-  if vol_list:
-    ws2.append_rows(vol_list, value_input_option="USER_ENTERED")
+  tot = len(df_all)
+  w_rr = len(df_all[df_all["Result_1_2RR"] == "WIN"])
+  wr_rr = round((w_rr / tot) * 100, 2)
+  pnl_rr = round(df_all["PnL_1_2RR_%"].sum(), 2)
+  num_years = max(1, df_all["Year"].nunique())
+  avg_yr = round(tot / num_years, 1)
 
-  # 3rd Sheet: Ready_For_Tomorrow
-  ws3 = (
-      sh.worksheet(TAB_3_READY)
-      if TAB_3_READY in titles
-      else sh.add_worksheet(TAB_3_READY, max(2500, len(ready_list) + 20), 15)
-  )
-  ws3.clear()
-  ws3.append_row([
-      "SHEET 3: READY FOR TOMORROW (GTT ENTRY > LAST CLOSE) | Updated:"
-      f" {now_str}"
-  ])
-  ws3.append_row([
-      "Symbol",
-      "Swing_High_Date",
-      "Pullback_Conf_Date",
-      "Vol_Break_Date",
-      "Vol_Ratio_x",
-      "Last_Close",
-      "Entry_Price_GTT",
-      "Upside_To_Entry_%",
-      "Initial_SL",
-      "Risk_%",
-      "Target_4Pct_Price",
-      "Trail_SL_At_4Pct",
-      "Avg_Turnover_20D_Cr",
-      "Status",
-  ])
-  if ready_list:
-    ws3.append_rows(ready_list, value_input_option="USER_ENTERED")
-
+  print("\n===========================================================")
+  print(" CONCEPT BACKTEST: WK CHoCH -> D 20EMA CONS -> 10D VOL SPIKE")
+  print("===========================================================")
   print(
-      f"✅ Successfully updated '{TAB_1_CHOCH}', '{TAB_2_VOL}', and"
-      f" '{TAB_3_READY}'!"
+      f" 1:2 RR OVERALL | Trades: {tot} (~{avg_yr}/yr) | Win Rate: {wr_rr}% |"
+      f" PnL: {pnl_rr}%"
   )
-except Exception as e:
-  print(f"❌ Sheet update error: {e}")
-    
+  for pct, col_name in [
+      (4.0, "Tgt_4Pct_Res"),
+      (6.0, "Tgt_6Pct_Res"),
+      (8.0, "Tgt_8Pct_Res"),
+  ]:
+    closed = df_all[df_all[col_name].isin(["WIN", "LOSS"])]
+    if not closed.empty:
+      c_w = len(closed[closed[col_name] == "WIN"])
+      c_wr = round((c_w / len(closed)) * 100, 2)
+      print(
+          f" FIXED {pct:>4.1f}% | Closed: {len(closed):<4} | Wins: {c_w:<4} |"
+          f" Win Rate: {c_wr:>6}%"
+      )
+  print("-----------------------------------------------------------")
+  for yr, grp in df_all.groupby("Year", sort=True):
+    y_tot = len(grp)
+    y_w = len(grp[grp["Result_1_2RR"] == "WIN"])
+    y_wr = round((y_w / y_tot) * 100, 2) if y_tot else 0.0
+    y_pnl = round(grp["PnL_1_2RR_%"].sum(), 2)
+    print(
+        f" YEAR {yr} | Trades: {y_tot:<4} | 1:2 WR: {y_wr:>6}% | 1:2 PnL:"
+        f" {y_pnl:>8}%"
+    )
+  print("===========================================================")
+
+  try:
+    titles = [x.title for x in sh.worksheets()]
+    ws = (
+        sh.worksheet(TAB_NAME)
+        if TAB_NAME in titles
+        else sh.add_worksheet(TAB_NAME, max(3000, tot + 20), 21)
+    )
+    ws.clear()
+    ws.append_row([
+        "WK 3L+3R CHOCH -> DAILY 20EMA CONS -> 10D MAX VOL SPIKE |"
+        f" {datetime.now(IST).strftime('%d-%b-%Y')}"
+    ])
+    ws.append_row(cols)
+    ws.append_rows(all_rows, value_input_option="USER_ENTERED")
+    print(f"✅ Saved concept backtest log to '{TAB_NAME}'!")
+  except Exception as e:
+    print(f"❌ Sheet update error: {e}")
+else:
+  print("⚠️ Is strict concept ke hisaab se koi trade nahi mili.")
+      
