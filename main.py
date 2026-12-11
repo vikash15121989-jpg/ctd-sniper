@@ -19,7 +19,9 @@ MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above S
 VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
 MAX_CLOSE_BELOW_SH_PCT = 0.02    # Valid while close >= swing_high * (1 - 0.02)
 PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
-RECENT_VOL_BO_DAYS = 30          # Keep active weekly CHoCH + >10D max vol setups within last 30 days
+MIN_CHOCH_AGE_DAYS = 7           # Recent CHoCH lower bound (7-14 days window)
+MAX_CHOCH_AGE_DAYS = 14          # Reject stale CHoCH older than 14 days
+RECENT_VOL_BO_DAYS = 14          # Keep active weekly CHoCH + >10D max vol setups within 14 days
 PROGRESS_EVERY = 25
 
 SHEET_NAME = "CTD_Sniper"
@@ -29,7 +31,7 @@ CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
 print(
     "=== CTD_SNIPER MERGED LIVE RUNNER: [1] 'Ready For Tomorrow' (Weekly LL/LH)"
-    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Strict CHoCH + Hyperlink) ===",
+    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Recent 7-14D CHoCH + Hyperlink) ===",
     flush=True,
 )
 
@@ -266,10 +268,10 @@ def scan_weekly_3l3r_choch_10d_vol(
     avg_to: float,
 ):
   """
-  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH + >10D Max Volume.
+  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH (Recent 7-14D window) + >10D Max Volume.
   - Only considers a weekly swing high formed during an active downtrend (`LL` + `LH`).
   - Finds the INITIAL break (`CHoCH`) of that specific downtrend swing high.
-  - Ignores subsequent post-CHoCH highs/BOS unless a new `LL + LH` downtrend forms.
+  - Keeps only recent CHoCH cross dates within [MIN_CHOCH_AGE_DAYS, MAX_CHOCH_AGE_DAYS].
   """
   n_d = len(df_d)
   n_w = len(df_w)
@@ -295,8 +297,6 @@ def scan_weekly_3l3r_choch_10d_vol(
     ):
       wk_sl_list.append((i, i + lr, float(w_lows[i])))
 
-  # Filter weekly swing highs that occurred in a downtrend AND have a subsequent lower low
-  # confirming they belong to a downtrend swing structure rather than post-CHoCH expansion.
   dt_wk_sh_candidates = []
   for h_idx, h_conf_idx, sh_price in wk_sh_list:
     prior_hs = [val for (idx_h, _, val) in wk_sh_list if idx_h < h_idx]
@@ -321,16 +321,11 @@ def scan_weekly_3l3r_choch_10d_vol(
 
   h_idx, h_conf_idx, wk_sh_price = dt_wk_sh_candidates[-1]
   wk_sh_dt = w_dates[h_idx]
-  wk_conf_dt = w_dates[h_conf_idx]
 
-  # Ensure no new downtrend lower-high structure started after this CHoCH candidate
-  newer_dt_after = [
-      cand for cand in dt_wk_sh_candidates if cand[0] > h_idx
-  ]
+  newer_dt_after = [cand for cand in dt_wk_sh_candidates if cand[0] > h_idx]
   if newer_dt_after:
     return None
 
-  # Locate first weekly close above this downtrend swing high (true CHoCH)
   choch_w_idx = None
   for w_i in range(h_conf_idx + 1, n_w):
     if w_closes[w_i - 1] <= wk_sh_price and w_closes[w_i] > wk_sh_price:
@@ -345,11 +340,16 @@ def scan_weekly_3l3r_choch_10d_vol(
   if choch_d_idx < 0 or choch_d_idx >= n_d:
     return None
 
+  latest_dt = dates[-1]
+  choch_dt_actual = dates[choch_d_idx]
+  choch_age_days = (latest_dt - choch_dt_actual).days
+  if not (MIN_CHOCH_AGE_DAYS <= choch_age_days <= MAX_CHOCH_AGE_DAYS):
+    return None
+
   cmp_price = round(float(closes[-1]), 2)
   if cmp_price < wk_sh_price * (1.0 - MAX_CLOSE_BELOW_SH_PCT):
     return None
 
-  # Look for >10D max daily volume spike on or after CHoCH
   vol_10d_bo_idx = None
   search_vol_start = max(choch_d_idx, VOL_LOOKBACK)
   for b in range(n_d - 1, search_vol_start - 1, -1):
@@ -373,7 +373,7 @@ def scan_weekly_3l3r_choch_10d_vol(
   status = (
       "TODAY_10D_VOL_BO"
       if days_since_vol_bo == 0
-      else f"ACTIVE_{days_since_vol_bo}D_AGO"
+      else f"CHOCH_{choch_age_days}D_VOL_{days_since_vol_bo}DA"
   )
 
   return [
@@ -382,7 +382,7 @@ def scan_weekly_3l3r_choch_10d_vol(
       cmp_price,
       round(wk_sh_price, 2),
       wk_sh_dt.strftime("%Y-%m-%d"),
-      dates[choch_d_idx].strftime("%Y-%m-%d"),
+      choch_dt_actual.strftime("%Y-%m-%d"),
       dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
       vol_multiple,
       bo_candle_high,
