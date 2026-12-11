@@ -16,14 +16,16 @@ MAX_CLOSE_BELOW_SH_PCT = 0.02    # Valid while daily close >= sh_price * (1 - 0.
 MAX_WAIT_DAYS = 20               # Max days after 10D vol breakout to wait for vol breakout entry
 MAX_RISK_PCT = 0.12              # Max 12% risk cap from entry to SL
 FIXED_TARGET_PCTS = [4.0, 6.0, 8.0, 10.0, 12.0]
+PROGRESS_EVERY = 10              # Print progress every 10 stocks
 
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
 TAB_NAME = "LOWEST_DT_SH_VOL_ENTRY_BT"
 
 print(
-    "=== CTD_SNIPER BACKTEST: LOWEST DOWNTREND SH -> 10D VOL CROSS -> 2% CLOSE"
-    f" HOLD -> VOL BREAKOUT @ BO_HIGH ({FIXED_TARGET_PCTS}) ==="
+    "=== CTD_SNIPER FAST BACKTEST: LOWEST DOWNTREND SH -> 10D VOL CROSS ->"
+    f" 2% CLOSE HOLD -> VOL BREAKOUT @ BO_HIGH ({FIXED_TARGET_PCTS}) ===",
+    flush=True,
 )
 
 # -------------------------------------------------------------
@@ -81,17 +83,17 @@ except Exception as e:
   STOCKS = []
 
 
-def find_lowest_downtrend_swing_high(highs: np.ndarray, lows: np.ndarray, up_to_idx: int):
+def precompute_lowest_dt_sh_array(highs: np.ndarray, lows: np.ndarray):
   """
-    Finds confirmed swing highs up to `up_to_idx` (using index `j + 1` as
-    confirmation so no future bar is used), filters those formed in a
-    downtrend (prior LH and LL), and returns the lowest swing high:
-    (sh_idx, sh_conf_idx, sh_price)
+    Precomputes for every bar `idx` the lowest confirmed downtrend (LL + LH)
+    swing high whose confirmation index `j + 1 < idx`.
+    Returns a list of length `n` with `(sh_idx, sh_conf_idx, sh_price)` or None.
     """
+  n = len(highs)
   sh_list = []
   sl_list = []
 
-  for j in range(1, up_to_idx):
+  for j in range(1, n - 1):
     if highs[j] > highs[j - 1] and highs[j] >= highs[j + 1]:
       sh_list.append((j, j + 1, float(highs[j])))
     if lows[j] < lows[j - 1] and lows[j] <= lows[j + 1]:
@@ -104,13 +106,24 @@ def find_lowest_downtrend_swing_high(highs: np.ndarray, lows: np.ndarray, up_to_
     if len(prior_hs) < 2 or len(prior_ls) < 2:
       continue
     if prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]:
-      dt_candidates.append((h_idx, conf_idx, sh_price))
+      dt_candidates.append((conf_idx, h_idx, sh_price))
 
-  if not dt_candidates:
-    return None
+  dt_candidates.sort(key=lambda x: x[0])
 
-  # Lowest swing high among downtrend swing highs
-  return min(dt_candidates, key=lambda item: item[2])
+  result_by_idx = [None] * n
+  cand_ptr = 0
+  best_lowest = None
+
+  for idx in range(n):
+    while cand_ptr < len(dt_candidates) and dt_candidates[cand_ptr][0] < idx:
+      conf_idx, h_idx, sh_price = dt_candidates[cand_ptr]
+      cand = (h_idx, conf_idx, sh_price)
+      if best_lowest is None or sh_price < best_lowest[2]:
+        best_lowest = cand
+      cand_ptr += 1
+    result_by_idx[idx] = best_lowest
+
+  return result_by_idx
 
 
 def simulate_from_entry_level(
@@ -124,7 +137,6 @@ def simulate_from_entry_level(
   tp_price = round(entry_price * (1.0 + (target_pct / 100.0)), 2)
   n = len(highs)
   filled = False
-  fill_idx = None
 
   for idx in range(start_idx, n):
     if not filled:
@@ -132,8 +144,6 @@ def simulate_from_entry_level(
         return None
       if float(highs[idx]) >= entry_price:
         filled = True
-        fill_idx = idx
-        # Check same day after fill only if low didn't breach SL
         if float(lows[idx]) <= sl_price:
           pnl = round(((sl_price - entry_price) / entry_price) * 100.0, 2)
           return "LOSS", pnl, dates[idx].strftime("%Y-%m-%d"), idx
@@ -164,6 +174,7 @@ def backtest_lowest_dt_sh_vol_entry(symbol: str):
         auto_adjust=False,
         progress=False,
         threads=False,
+        timeout=15,
     )
     if df is None or df.empty:
       return rows
@@ -188,19 +199,20 @@ def backtest_lowest_dt_sh_vol_entry(symbol: str):
     avg_to_arr = df["Avg_Turnover_20D"].values.astype(float)
     dates = df.index
 
+    lowest_sh_by_idx = precompute_lowest_dt_sh_array(highs, lows)
+
     n = len(df)
     idx = VOL_LOOKBACK + 5
 
     while idx < n - 3:
-      lowest_sh = find_lowest_downtrend_swing_high(highs, lows, up_to_idx=idx)
+      lowest_sh = lowest_sh_by_idx[idx]
       if lowest_sh is None:
         idx += 1
         continue
 
       sh_idx, sh_conf_idx, sh_price = lowest_sh
-      start_bo = max(sh_conf_idx + 1, VOL_LOOKBACK)
+      start_bo = max(sh_conf_idx + 1, VOL_LOOKBACK, idx)
 
-      # Step 2: Cross swing high with at least 10 trading days high volume
       bo_idx = None
       for b in range(start_bo, n - 2):
         crossed_sh = closes[b - 1] <= sh_price and closes[b] > sh_price
@@ -215,15 +227,12 @@ def backtest_lowest_dt_sh_vol_entry(symbol: str):
       bo_high_entry = round(float(highs[bo_idx]), 2)
       min_close_allowed = sh_price * (1.0 - MAX_CLOSE_BELOW_SH_PCT)
 
-      # Step 3 & 4: While price pulls back (closes >= sh_price - 2%), wait for
-      # volume breakout (vols[k] > vols[k-1])
       trigger_idx = None
       pullback_lows = []
       saw_pullback = False
 
       max_k = min(bo_idx + MAX_WAIT_DAYS, n - 2)
       for k in range(bo_idx + 1, max_k + 1):
-        # If price closes more than 2% below swing high, setup is invalidated
         if closes[k] < min_close_allowed:
           break
 
@@ -231,8 +240,9 @@ def backtest_lowest_dt_sh_vol_entry(symbol: str):
           saw_pullback = True
           pullback_lows.append(float(lows[k]))
 
-        # Volume breakout: current day volume > previous day volume
-        if vols[k] > vols[k - 1] and (saw_pullback or closes[k] <= bo_high_entry):
+        if vols[k] > vols[k - 1] and (
+            saw_pullback or closes[k] <= bo_high_entry
+        ):
           trigger_idx = k
           pullback_lows.append(float(lows[k]))
           break
@@ -302,7 +312,7 @@ total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
   all_rows.extend(backtest_lowest_dt_sh_vol_entry(sym))
-  if i % 50 == 0 or i == total_stocks:
+  if i % PROGRESS_EVERY == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
         f"⏳ Progress: {i}/{total_stocks} stocks | Rows found: {len(all_rows)}"
@@ -364,9 +374,9 @@ if all_rows:
     ])
     ws.append_row(cols)
     ws.append_rows(all_rows, value_input_option="USER_ENTERED")
-    print(f"✅ Saved backtest log to '{TAB_NAME}'!")
+    print(f"✅ Saved backtest log to '{TAB_NAME}'!", flush=True)
   except Exception as e:
-    print(f"❌ Sheet update error: {e}")
+    print(f"❌ Sheet update error: {e}", flush=True)
 else:
-  print("⚠️ Koi trade nahi mili.")
+  print("⚠️ Koi trade nahi mili.", flush=True)
     
