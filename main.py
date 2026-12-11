@@ -18,7 +18,7 @@ MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above S
 
 VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
 MAX_CLOSE_BELOW_SH_PCT = 0.02    # Valid while close >= swing_high * (1 - 0.02)
-PIVOT_LR_WEEKLY = 3              # 3L + 3R on weekly candles
+PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
 RECENT_VOL_BO_DAYS = 30          # Keep active weekly CHoCH + >10D max vol setups within last 30 days
 PROGRESS_EVERY = 25
 
@@ -29,7 +29,7 @@ CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
 print(
     "=== CTD_SNIPER MERGED LIVE RUNNER: [1] 'Ready For Tomorrow' (Weekly LL/LH)"
-    " + [2] 'WK_3L3R_CHOCH_10D_VOL' ===",
+    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Strict CHoCH + Hyperlink) ===",
     flush=True,
 )
 
@@ -75,6 +75,23 @@ def is_equity_stock(symbol: str) -> bool:
   return True
 
 
+def make_tv_hyperlink(sym_clean: str) -> str:
+  url = f"https://in.tradingview.com/chart/?symbol=NSE:{sym_clean}"
+  return f'=HYPERLINK("{url}", "{sym_clean} Chart")'
+
+
+def normalize_ohlcv(df: pd.DataFrame, require_volume: bool = True) -> pd.DataFrame:
+  if df is None or df.empty:
+    return pd.DataFrame()
+  if isinstance(df.columns, pd.MultiIndex):
+    df.columns = df.columns.get_level_values(0)
+  req_cols = ["Open", "High", "Low", "Close"] + (["Volume"] if require_volume else [])
+  df = df.dropna(subset=req_cols).copy()
+  if df.index.tz is not None:
+    df.index = df.index.tz_localize(None)
+  return df
+
+
 try:
   gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
   sh = gc.open(SHEET_NAME)
@@ -94,12 +111,12 @@ def get_confirmed_weekly_swing_high(
     require_ll_lh: bool = True,
 ):
   """
-    Finds the latest confirmed Weekly Swing High without look-ahead:
-    1. Prior downtrend context (`LL` + `LH`) on weekly candles.
-    2. Candidate weekly swing high `h_idx`.
-    3. Last selling candle (`Close < Open`) around `h_idx`; pullback is valid ONLY
-       when a subsequent candle breaks `lows[last_sell_idx]`.
-    """
+  Finds the latest confirmed Weekly Swing High on direct 1wk data without look-ahead:
+  1. Prior downtrend context (`LL` + `LH`) on weekly candles.
+  2. Candidate weekly swing high `h_idx`.
+  3. Last selling candle (`Close < Open`) around `h_idx`; pullback is valid ONLY
+     when a subsequent candle breaks `lows[last_sell_idx]`.
+  """
   if df_w is None or df_w.empty or len(df_w) < 6:
     return None, None, None, None, None
 
@@ -222,7 +239,6 @@ def scan_ready_for_tomorrow(
 
   tp_4pct = round(entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2)
   avg_to_cr = round(avg_to / 10_000_000.0, 2)
-  tv_url = f"https://in.tradingview.com/chart/?symbol=NSE:{sym_clean}"
 
   return [
       sym_clean,
@@ -235,7 +251,7 @@ def scan_ready_for_tomorrow(
       sh_dt.strftime("%Y-%m-%d"),
       conf_dt.strftime("%Y-%m-%d"),
       avg_to_cr,
-      tv_url,
+      make_tv_hyperlink(sym_clean),
   ]
 
 
@@ -249,7 +265,12 @@ def scan_weekly_3l3r_choch_10d_vol(
     dates: pd.DatetimeIndex,
     avg_to: float,
 ):
-  """Logic 2: Weekly 3L+3R Downtrend Swing High CHoCH + >10D Max Volume."""
+  """
+  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH + >10D Max Volume.
+  - Only considers a weekly swing high formed during an active downtrend (`LL` + `LH`).
+  - Finds the INITIAL break (`CHoCH`) of that specific downtrend swing high.
+  - Ignores subsequent post-CHoCH highs/BOS unless a new `LL + LH` downtrend forms.
+  """
   n_d = len(df_d)
   n_w = len(df_w)
   lr = PIVOT_LR_WEEKLY
@@ -258,6 +279,7 @@ def scan_weekly_3l3r_choch_10d_vol(
 
   w_highs = df_w["High"].values.astype(float)
   w_lows = df_w["Low"].values.astype(float)
+  w_closes = df_w["Close"].values.astype(float)
   w_dates = df_w.index
 
   wk_sh_list = []
@@ -273,14 +295,26 @@ def scan_weekly_3l3r_choch_10d_vol(
     ):
       wk_sl_list.append((i, i + lr, float(w_lows[i])))
 
+  # Filter weekly swing highs that occurred in a downtrend AND have a subsequent lower low
+  # confirming they belong to a downtrend swing structure rather than post-CHoCH expansion.
   dt_wk_sh_candidates = []
   for h_idx, h_conf_idx, sh_price in wk_sh_list:
     prior_hs = [val for (idx_h, _, val) in wk_sh_list if idx_h < h_idx]
     prior_ls = [val for (idx_l, _, val) in wk_sl_list if idx_l < h_idx]
     if len(prior_hs) < 2 or len(prior_ls) < 2:
       continue
-    if prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]:
-      dt_wk_sh_candidates.append((h_idx, h_conf_idx, sh_price))
+    if not (prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]):
+      continue
+
+    subsequent_ls = [
+        (idx_l, val) for (idx_l, _, val) in wk_sl_list if idx_l > h_idx
+    ]
+    if not subsequent_ls:
+      continue
+    if subsequent_ls[-1][1] >= prior_ls[-1]:
+      continue
+
+    dt_wk_sh_candidates.append((h_idx, h_conf_idx, sh_price))
 
   if not dt_wk_sh_candidates:
     return None
@@ -289,33 +323,33 @@ def scan_weekly_3l3r_choch_10d_vol(
   wk_sh_dt = w_dates[h_idx]
   wk_conf_dt = w_dates[h_conf_idx]
 
-  newer_sh_after = [
-      (idx_h, c_h, val)
-      for (idx_h, c_h, val) in wk_sh_list
-      if idx_h > h_idx and c_h < n_w
+  # Ensure no new downtrend lower-high structure started after this CHoCH candidate
+  newer_dt_after = [
+      cand for cand in dt_wk_sh_candidates if cand[0] > h_idx
   ]
-  if newer_sh_after:
-    last_newer_sh = newer_sh_after[-1][2]
-    if last_newer_sh > wk_sh_price * 1.08:
-      return None
-
-  conf_d_idx = int(np.searchsorted(dates, wk_conf_dt, side="left"))
-  if conf_d_idx >= n_d - 1:
+  if newer_dt_after:
     return None
 
-  choch_d_idx = None
-  for d in range(max(conf_d_idx, 1), n_d):
-    if closes[d - 1] <= wk_sh_price and closes[d] > wk_sh_price:
-      choch_d_idx = d
+  # Locate first weekly close above this downtrend swing high (true CHoCH)
+  choch_w_idx = None
+  for w_i in range(h_conf_idx + 1, n_w):
+    if w_closes[w_i - 1] <= wk_sh_price and w_closes[w_i] > wk_sh_price:
+      choch_w_idx = w_i
       break
 
-  if choch_d_idx is None:
+  if choch_w_idx is None:
+    return None
+
+  choch_w_dt = w_dates[choch_w_idx]
+  choch_d_idx = int(np.searchsorted(dates, choch_w_dt, side="left"))
+  if choch_d_idx < 0 or choch_d_idx >= n_d:
     return None
 
   cmp_price = round(float(closes[-1]), 2)
   if cmp_price < wk_sh_price * (1.0 - MAX_CLOSE_BELOW_SH_PCT):
     return None
 
+  # Look for >10D max daily volume spike on or after CHoCH
   vol_10d_bo_idx = None
   search_vol_start = max(choch_d_idx, VOL_LOOKBACK)
   for b in range(n_d - 1, search_vol_start - 1, -1):
@@ -335,7 +369,6 @@ def scan_weekly_3l3r_choch_10d_vol(
   vol_multiple = round(float(vols[vol_10d_bo_idx]) / max(1.0, max_10d_prev), 2)
   bo_candle_high = round(float(highs[vol_10d_bo_idx]), 2)
   avg_to_cr = round(avg_to / 10_000_000.0, 2)
-  tv_url = f"https://in.tradingview.com/chart/?symbol=NSE:{sym_clean}"
 
   status = (
       "TODAY_10D_VOL_BO"
@@ -354,7 +387,7 @@ def scan_weekly_3l3r_choch_10d_vol(
       vol_multiple,
       bo_candle_high,
       avg_to_cr,
-      tv_url,
+      make_tv_hyperlink(sym_clean),
   ]
 
 
@@ -363,44 +396,35 @@ def scan_symbol_merged(symbol: str):
     sym_clean = clean_symbol(symbol)
     ticker = f"{sym_clean}.NS"
 
-    df_d = yf.download(
+    df_d_raw = yf.download(
         ticker,
-        period="3y",
+        period="6mo",
         interval="1d",
         auto_adjust=False,
         progress=False,
         threads=False,
         timeout=15,
     )
-    if df_d is None or df_d.empty:
-      return None, None
+    df_w_raw = yf.download(
+        ticker,
+        period="3y",
+        interval="1wk",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+        timeout=15,
+    )
 
-    if isinstance(df_d.columns, pd.MultiIndex):
-      df_d.columns = df_d.columns.get_level_values(0)
+    df_d = normalize_ohlcv(df_d_raw, require_volume=True)
+    df_w = normalize_ohlcv(df_w_raw, require_volume=False)
 
-    df_d.dropna(subset=["Open", "High", "Low", "Close", "Volume"], inplace=True)
-    if df_d.index.tz is not None:
-      df_d.index = df_d.index.tz_localize(None)
-
-    if len(df_d) < LOOKBACK_20D + 2:
+    if df_d.empty or df_w.empty or len(df_d) < LOOKBACK_20D + 2:
       return None, None
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     avg_to = float(df_d["Turnover"].tail(LOOKBACK_20D).mean())
     if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
       return None, None
-
-    df_w = (
-        df_d.resample("W-FRI")
-        .agg({
-            "Open": "first",
-            "High": "max",
-            "Low": "min",
-            "Close": "last",
-            "Volume": "sum",
-        })
-        .dropna(subset=["Open", "High", "Low", "Close"])
-    )
 
     highs = df_d["High"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
@@ -472,6 +496,13 @@ if ready_rows:
 if choch_vol_rows:
   choch_vol_rows.sort(key=lambda r: (r[6], r[7]), reverse=True)
 
+
+def write_tab(ws, title_banner: str, headers: list, rows: list):
+  ws.clear()
+  payload = [[title_banner], headers] + rows
+  ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
+
+
 try:
   titles = [x.title for x in sh.worksheets()]
 
@@ -480,14 +511,13 @@ try:
       if READY_TAB in titles
       else sh.add_worksheet(READY_TAB, max(1000, len(ready_rows) + 20), len(cols_ready))
   )
-  ws_ready.clear()
-  ws_ready.append_row([
+  write_tab(
+      ws_ready,
       f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | "
-      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}"
-  ])
-  ws_ready.append_row(cols_ready)
-  if ready_rows:
-    ws_ready.append_rows(ready_rows, value_input_option="USER_ENTERED")
+      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
+      cols_ready,
+      ready_rows,
+  )
   print(f"✅ Updated '{READY_TAB}' ({len(ready_rows)} rows)!", flush=True)
 
   ws_choch = (
@@ -497,14 +527,13 @@ try:
           CHOCH_VOL_TAB, max(1000, len(choch_vol_rows) + 20), len(cols_choch)
       )
   )
-  ws_choch.clear()
-  ws_choch.append_row([
+  write_tab(
+      ws_choch,
       f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | "
-      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}"
-  ])
-  ws_choch.append_row(cols_choch)
-  if choch_vol_rows:
-    ws_choch.append_rows(choch_vol_rows, value_input_option="USER_ENTERED")
+      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
+      cols_choch,
+      choch_vol_rows,
+  )
   print(f"✅ Updated '{CHOCH_VOL_TAB}' ({len(choch_vol_rows)} rows)!", flush=True)
 
 except Exception as e:
