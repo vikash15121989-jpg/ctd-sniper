@@ -19,7 +19,7 @@ MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above S
 VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
 MAX_CLOSE_BELOW_SH_PCT = 0.02    # Valid while close >= swing_high * (1 - 0.02)
 PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
-MIN_CHOCH_AGE_DAYS = 7           # Recent CHoCH lower bound (7-14 days window)
+MIN_CHOCH_AGE_DAYS = 0           # Include fresh 0-6D breaks too
 MAX_CHOCH_AGE_DAYS = 14          # Reject stale CHoCH older than 14 days
 RECENT_VOL_BO_DAYS = 14          # Keep active weekly CHoCH + >10D max vol setups within 14 days
 PROGRESS_EVERY = 25
@@ -31,7 +31,7 @@ CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
 print(
     "=== CTD_SNIPER MERGED LIVE RUNNER: [1] 'Ready For Tomorrow' (Weekly LL/LH)"
-    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Recent 7-14D CHoCH + Hyperlink) ===",
+    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Recent 0-14D CHoCH + Hyperlink) ===",
     flush=True,
 )
 
@@ -268,7 +268,7 @@ def scan_weekly_3l3r_choch_10d_vol(
     avg_to: float,
 ):
   """
-  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH (Recent 7-14D window) + >10D Max Volume.
+  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH (Recent 0-14D window) + >10D Max Volume.
   - Only considers a weekly swing high formed during an active downtrend (`LL` + `LH`).
   - Finds the INITIAL break (`CHoCH`) of that specific downtrend swing high.
   - Keeps only recent CHoCH cross dates within [MIN_CHOCH_AGE_DAYS, MAX_CHOCH_AGE_DAYS].
@@ -342,7 +342,7 @@ def scan_weekly_3l3r_choch_10d_vol(
 
   latest_dt = dates[-1]
   choch_dt_actual = dates[choch_d_idx]
-  choch_age_days = (latest_dt - choch_dt_actual).days
+  choch_age_days = max(0, (latest_dt - choch_dt_actual).days)
   if not (MIN_CHOCH_AGE_DAYS <= choch_age_days <= MAX_CHOCH_AGE_DAYS):
     return None
 
