@@ -17,11 +17,10 @@ MAX_CHASE_ABOVE_SH = 0.015       # Max 1.5% above sh_price for immediate GTT rea
 MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above SL
 
 VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
-MAX_CLOSE_BELOW_SH_PCT = 0.02    # Valid while close >= swing_high * (1 - 0.02)
+MAX_ABOVE_SH_PCT = 0.06          # Exclude stocks that ran away into an extended uptrend
+MAX_BELOW_SH_PCT = 0.15          # Allow pullback/retest below SH as long as post-SH low & structure hold
 PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
-MIN_CHOCH_AGE_DAYS = 0           # Include fresh 0-6D breaks too
-MAX_CHOCH_AGE_DAYS = 14          # Reject stale CHoCH older than 14 days
-RECENT_VOL_BO_DAYS = 14          # Keep active weekly CHoCH + >10D max vol setups within 14 days
+RECENT_VOL_BO_DAYS = 21          # Keep active >10D max vol setups within 21 trading days
 PROGRESS_EVERY = 25
 
 SHEET_NAME = "CTD_Sniper"
@@ -31,7 +30,7 @@ CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
 print(
     "=== CTD_SNIPER MERGED LIVE RUNNER: [1] 'Ready For Tomorrow' (Weekly LL/LH)"
-    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Recent 0-14D CHoCH + Hyperlink) ===",
+    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Post-SH Low Intact + No Uptrend Chase) ===",
     flush=True,
 )
 
@@ -262,16 +261,18 @@ def scan_weekly_3l3r_choch_10d_vol(
     df_d: pd.DataFrame,
     df_w: pd.DataFrame,
     highs: np.ndarray,
+    lows: np.ndarray,
     closes: np.ndarray,
     vols: np.ndarray,
     dates: pd.DatetimeIndex,
     avg_to: float,
 ):
   """
-  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH (Recent 0-14D window) + >10D Max Volume.
-  - Only considers a weekly swing high formed during an active downtrend (`LL` + `LH`).
-  - Finds the INITIAL break (`CHoCH`) of that specific downtrend swing high.
-  - Keeps only recent CHoCH cross dates within [MIN_CHOCH_AGE_DAYS, MAX_CHOCH_AGE_DAYS].
+  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH + >10D Max Volume.
+  - Finds a weekly swing high (`wk_sh_price`) in a downtrend (`LL` + `LH`).
+  - Checks that `CHoCH` occurred (`High >= wk_sh_price`, touch or close) after confirmation.
+  - Excludes stocks that ran away into an extended uptrend (`cmp_price > wk_sh_price * (1 + MAX_ABOVE_SH_PCT)`).
+  - Ensures the low formed after `wk_sh_price` (`post_sh_low`) was NOT broken downward (`no bearish BoS`).
   """
   n_d = len(df_d)
   n_w = len(df_w)
@@ -281,7 +282,6 @@ def scan_weekly_3l3r_choch_10d_vol(
 
   w_highs = df_w["High"].values.astype(float)
   w_lows = df_w["Low"].values.astype(float)
-  w_closes = df_w["Close"].values.astype(float)
   w_dates = df_w.index
 
   wk_sh_list = []
@@ -322,32 +322,47 @@ def scan_weekly_3l3r_choch_10d_vol(
   h_idx, h_conf_idx, wk_sh_price = dt_wk_sh_candidates[-1]
   wk_sh_dt = w_dates[h_idx]
 
+  # Avoid chasing if a newer confirmed downtrend SH has already formed later
   newer_dt_after = [cand for cand in dt_wk_sh_candidates if cand[0] > h_idx]
   if newer_dt_after:
     return None
 
-  choch_w_idx = None
-  for w_i in range(h_conf_idx + 1, n_w):
-    if w_closes[w_i - 1] <= wk_sh_price and w_closes[w_i] > wk_sh_price:
-      choch_w_idx = w_i
+  conf_w_dt = w_dates[h_conf_idx]
+  search_d_start = int(np.searchsorted(dates, conf_w_dt, side="right"))
+  if search_d_start < 0 or search_d_start >= n_d:
+    return None
+
+  # Initial touch/break above wk_sh_price on daily candles (includes wick touch & pullback)
+  choch_d_idx = None
+  for d_i in range(search_d_start, n_d):
+    if highs[d_i] >= wk_sh_price:
+      choch_d_idx = d_i
       break
 
-  if choch_w_idx is None:
+  if choch_d_idx is None:
     return None
 
-  choch_w_dt = w_dates[choch_w_idx]
-  choch_d_idx = int(np.searchsorted(dates, choch_w_dt, side="left"))
-  if choch_d_idx < 0 or choch_d_idx >= n_d:
-    return None
+  # Low formed after the swing high must remain intact (no bearish BoS)
+  post_sh_d_start = int(np.searchsorted(dates, wk_sh_dt, side="right"))
+  if post_sh_d_start < n_d - 1:
+    post_sh_low = float(np.min(lows[post_sh_d_start:-1]))
+    if float(np.min(lows[post_sh_d_start:])) < post_sh_low or closes[-1] < post_sh_low:
+      return None
 
-  latest_dt = dates[-1]
-  choch_dt_actual = dates[choch_d_idx]
-  choch_age_days = max(0, (latest_dt - choch_dt_actual).days)
-  if not (MIN_CHOCH_AGE_DAYS <= choch_age_days <= MAX_CHOCH_AGE_DAYS):
-    return None
+  # Also check weekly lows after h_idx so bearish weekly structure break is rejected
+  if h_idx + 1 < n_w:
+    prior_wk_lows = w_lows[h_idx + 1 : n_w]
+    if len(prior_wk_lows) >= 2:
+      earlier_min_low = float(np.min(prior_wk_lows[:-1]))
+      if float(np.min(prior_wk_lows)) < earlier_min_low:
+        return None
 
   cmp_price = round(float(closes[-1]), 2)
-  if cmp_price < wk_sh_price * (1.0 - MAX_CLOSE_BELOW_SH_PCT):
+  # Do not chase stocks that have already broken away into an extended uptrend
+  if cmp_price > wk_sh_price * (1.0 + MAX_ABOVE_SH_PCT):
+    return None
+  # Keep stocks around/pulling back near the swing high without deep breakdown
+  if cmp_price < wk_sh_price * (1.0 - MAX_BELOW_SH_PCT):
     return None
 
   vol_10d_bo_idx = None
@@ -365,6 +380,7 @@ def scan_weekly_3l3r_choch_10d_vol(
   if days_since_vol_bo > RECENT_VOL_BO_DAYS:
     return None
 
+  choch_age_td = (n_d - 1) - choch_d_idx
   max_10d_prev = float(np.max(vols[vol_10d_bo_idx - VOL_LOOKBACK : vol_10d_bo_idx]))
   vol_multiple = round(float(vols[vol_10d_bo_idx]) / max(1.0, max_10d_prev), 2)
   bo_candle_high = round(float(highs[vol_10d_bo_idx]), 2)
@@ -373,7 +389,7 @@ def scan_weekly_3l3r_choch_10d_vol(
   status = (
       "TODAY_10D_VOL_BO"
       if days_since_vol_bo == 0
-      else f"CHOCH_{choch_age_days}D_VOL_{days_since_vol_bo}DA"
+      else f"CHOCH_{choch_age_td}TD_VOL_{days_since_vol_bo}TDA"
   )
 
   return [
@@ -382,7 +398,7 @@ def scan_weekly_3l3r_choch_10d_vol(
       cmp_price,
       round(wk_sh_price, 2),
       wk_sh_dt.strftime("%Y-%m-%d"),
-      choch_dt_actual.strftime("%Y-%m-%d"),
+      dates[choch_d_idx].strftime("%Y-%m-%d"),
       dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
       vol_multiple,
       bo_candle_high,
@@ -427,13 +443,14 @@ def scan_symbol_merged(symbol: str):
       return None, None
 
     highs = df_d["High"].values.astype(float)
+    lows = df_d["Low"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
     vols = df_d["Volume"].values.astype(float)
     dates = df_d.index
 
     row_ready = scan_ready_for_tomorrow(sym_clean, df_d, df_w, avg_to)
     row_choch_vol = scan_weekly_3l3r_choch_10d_vol(
-        sym_clean, df_d, df_w, highs, closes, vols, dates, avg_to
+        sym_clean, df_d, df_w, highs, lows, closes, vols, dates, avg_to
     )
     return row_ready, row_choch_vol
   except Exception:
