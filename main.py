@@ -486,12 +486,12 @@ def fetch_3d_delivery_map(target_symbols: set[str], sessions_needed: int = 3) ->
   session.headers.update(NSE_HEADERS)
 
   now_ist = datetime.now(IST)
-  collected_sessions = []  # list of (trade_date_str, {sym: deliv_pct_str})
+  collected_sessions = []
   seen_trade_dates = set()
 
   for day_offset in range(0, 14):
     dt = now_ist - timedelta(days=day_offset)
-    if dt.weekday() >= 5:  # Skip Saturday/Sunday
+    if dt.weekday() >= 5:
       continue
 
     ddmmyyyy = dt.strftime("%d%m%Y")
@@ -551,7 +551,6 @@ def fetch_3d_delivery_map(target_symbols: set[str], sessions_needed: int = 3) ->
   if not collected_sessions:
     return {sym: "NA" for sym in target_symbols}
 
-  # Reverse so order is chronological: oldest of the 3 -> latest trading day
   collected_sessions.reverse()
 
   result = {}
@@ -676,4 +675,9 @@ try:
   )
   write_tab(
       ws_choch,
-      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10
+      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | "
+      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
+      cols_choch,
+      choch_vol_rows,
+  )
+  print(f"✅ Updated '{CHOC
