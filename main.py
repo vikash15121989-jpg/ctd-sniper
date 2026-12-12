@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import datetime, timedelta
+import io
 import json
 import os
 import time
@@ -6,6 +7,7 @@ import gspread
 import numpy as np
 import pandas as pd
 import pytz
+import requests
 import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -21,6 +23,7 @@ MAX_ABOVE_SH_PCT = 0.06          # Exclude stocks that ran away into an extended
 MAX_BELOW_SH_PCT = 0.15          # Allow pullback/retest below SH as long as post-SH low & structure hold
 PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
 RECENT_VOL_BO_DAYS = 21          # Keep active >10D max vol setups within 21 trading days
+DELIV_SESSIONS_COUNT = 3         # Last 3 trading days delivery % from NSE bhavcopy
 PROGRESS_EVERY = 25
 
 SHEET_NAME = "CTD_Sniper"
@@ -28,9 +31,18 @@ WATCHLIST_TAB = "Watchlist"
 READY_TAB = "Ready For Tomorrow"
 CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.nseindia.com/",
+    "Accept": "*/*",
+}
+
 print(
-    "=== CTD_SNIPER MERGED LIVE RUNNER: [1] 'Ready For Tomorrow' (Weekly LL/LH)"
-    " + [2] 'WK_3L3R_CHOCH_10D_VOL' (Direct 1wk + Post-SH Low Intact + No Uptrend Chase) ===",
+    "=== CTD_SNIPER MERGED LIVE RUNNER + 3D NSE BHAVCOPY DELIVERY % ===",
     flush=True,
 )
 
@@ -241,19 +253,23 @@ def scan_ready_for_tomorrow(
   tp_4pct = round(entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2)
   avg_to_cr = round(avg_to / 10_000_000.0, 2)
 
-  return [
-      sym_clean,
-      status,
-      cmp_price,
-      entry_price,
-      sl_price,
-      tp_4pct,
-      round(risk_pct, 2),
-      sh_dt.strftime("%Y-%m-%d"),
-      conf_dt.strftime("%Y-%m-%d"),
-      avg_to_cr,
-      make_tv_hyperlink(sym_clean),
-  ]
+  return {
+      "symbol": sym_clean,
+      "sort_key": (0 if status == "READY_GTT_NOW" else 1, round(risk_pct, 2)),
+      "row_prefix": [
+          sym_clean,
+          status,
+          cmp_price,
+          entry_price,
+          sl_price,
+          tp_4pct,
+          round(risk_pct, 2),
+          sh_dt.strftime("%Y-%m-%d"),
+          conf_dt.strftime("%Y-%m-%d"),
+          avg_to_cr,
+      ],
+      "tv_cell": make_tv_hyperlink(sym_clean),
+  }
 
 
 def scan_weekly_3l3r_choch_10d_vol(
@@ -322,7 +338,6 @@ def scan_weekly_3l3r_choch_10d_vol(
   h_idx, h_conf_idx, wk_sh_price = dt_wk_sh_candidates[-1]
   wk_sh_dt = w_dates[h_idx]
 
-  # Avoid chasing if a newer confirmed downtrend SH has already formed later
   newer_dt_after = [cand for cand in dt_wk_sh_candidates if cand[0] > h_idx]
   if newer_dt_after:
     return None
@@ -332,7 +347,6 @@ def scan_weekly_3l3r_choch_10d_vol(
   if search_d_start < 0 or search_d_start >= n_d:
     return None
 
-  # Initial touch/break above wk_sh_price on daily candles (includes wick touch & pullback)
   choch_d_idx = None
   for d_i in range(search_d_start, n_d):
     if highs[d_i] >= wk_sh_price:
@@ -342,14 +356,12 @@ def scan_weekly_3l3r_choch_10d_vol(
   if choch_d_idx is None:
     return None
 
-  # Low formed after the swing high must remain intact (no bearish BoS)
   post_sh_d_start = int(np.searchsorted(dates, wk_sh_dt, side="right"))
   if post_sh_d_start < n_d - 1:
     post_sh_low = float(np.min(lows[post_sh_d_start:-1]))
     if float(np.min(lows[post_sh_d_start:])) < post_sh_low or closes[-1] < post_sh_low:
       return None
 
-  # Also check weekly lows after h_idx so bearish weekly structure break is rejected
   if h_idx + 1 < n_w:
     prior_wk_lows = w_lows[h_idx + 1 : n_w]
     if len(prior_wk_lows) >= 2:
@@ -358,10 +370,8 @@ def scan_weekly_3l3r_choch_10d_vol(
         return None
 
   cmp_price = round(float(closes[-1]), 2)
-  # Do not chase stocks that have already broken away into an extended uptrend
   if cmp_price > wk_sh_price * (1.0 + MAX_ABOVE_SH_PCT):
     return None
-  # Keep stocks around/pulling back near the swing high without deep breakdown
   if cmp_price < wk_sh_price * (1.0 - MAX_BELOW_SH_PCT):
     return None
 
@@ -392,19 +402,23 @@ def scan_weekly_3l3r_choch_10d_vol(
       else f"CHOCH_{choch_age_td}TD_VOL_{days_since_vol_bo}TDA"
   )
 
-  return [
-      sym_clean,
-      status,
-      cmp_price,
-      round(wk_sh_price, 2),
-      wk_sh_dt.strftime("%Y-%m-%d"),
-      dates[choch_d_idx].strftime("%Y-%m-%d"),
-      dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
-      vol_multiple,
-      bo_candle_high,
-      avg_to_cr,
-      make_tv_hyperlink(sym_clean),
-  ]
+  return {
+      "symbol": sym_clean,
+      "sort_key": (dates[vol_10d_bo_idx], vol_multiple),
+      "row_prefix": [
+          sym_clean,
+          status,
+          cmp_price,
+          round(wk_sh_price, 2),
+          wk_sh_dt.strftime("%Y-%m-%d"),
+          dates[choch_d_idx].strftime("%Y-%m-%d"),
+          dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
+          vol_multiple,
+          bo_candle_high,
+          avg_to_cr,
+      ],
+      "tv_cell": make_tv_hyperlink(sym_clean),
+  }
 
 
 def scan_symbol_merged(symbol: str):
@@ -458,27 +472,146 @@ def scan_symbol_merged(symbol: str):
 
 
 # -------------------------------------------------------------
-# 2. RUN MERGED SCANNER & UPDATE BOTH SHEETS
+# 2. NSE BHAVCOPY 3-DAY DELIVERY % FETCHER FOR MATCHED STOCKS
 # -------------------------------------------------------------
-ready_rows = []
-choch_vol_rows = []
+def fetch_3d_delivery_map(target_symbols: set[str], sessions_needed: int = 3) -> dict[str, str]:
+  """
+  Downloads recent daily NSE full bhavcopies (`sec_bhavdata_full_DDMMYYYY.csv`)
+  and returns {SYMBOL: "D-2% | D-1% | D%"} for the latest `sessions_needed` trading days.
+  """
+  if not target_symbols:
+    return {}
+
+  session = requests.Session()
+  session.headers.update(NSE_HEADERS)
+
+  now_ist = datetime.now(IST)
+  collected_sessions = []  # list of (trade_date_str, {sym: deliv_pct_str})
+  seen_trade_dates = set()
+
+  for day_offset in range(0, 14):
+    dt = now_ist - timedelta(days=day_offset)
+    if dt.weekday() >= 5:  # Skip Saturday/Sunday
+      continue
+
+    ddmmyyyy = dt.strftime("%d%m%Y")
+    url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+
+    try:
+      resp = session.get(url, timeout=12)
+      if resp.status_code != 200 or not resp.text:
+        continue
+
+      df_bc = pd.read_csv(io.StringIO(resp.text), dtype=str)
+      df_bc.columns = [c.strip() for c in df_bc.columns]
+      if not {"SYMBOL", "SERIES", "DELIV_PER"}.issubset(df_bc.columns):
+        continue
+
+      df_bc["SYMBOL"] = df_bc["SYMBOL"].fillna("").str.strip().str.upper()
+      df_bc["SERIES"] = df_bc["SERIES"].fillna("").str.strip().str.upper()
+      df_bc["DELIV_PER"] = df_bc["DELIV_PER"].fillna("").str.strip()
+
+      trade_date_val = ""
+      if "DATE1" in df_bc.columns:
+        non_empty_dates = df_bc["DATE1"].fillna("").str.strip()
+        non_empty_dates = non_empty_dates[non_empty_dates != ""]
+        if not non_empty_dates.empty:
+          trade_date_val = non_empty_dates.iloc[0]
+
+      dedup_key = trade_date_val if trade_date_val else ddmmyyyy
+      if dedup_key in seen_trade_dates:
+        continue
+      seen_trade_dates.add(dedup_key)
+
+      sub = df_bc[
+          (df_bc["SERIES"] == "EQ") & (df_bc["SYMBOL"].isin(target_symbols))
+      ]
+      if sub.empty:
+        continue
+
+      day_map = {}
+      for _, r in sub.iterrows():
+        sym = r["SYMBOL"]
+        val_str = r["DELIV_PER"]
+        try:
+          num_val = float(val_str)
+          day_map[sym] = f"{num_val:.1f}%"
+        except ValueError:
+          day_map[sym] = "NA"
+
+      collected_sessions.append((dedup_key, day_map))
+      if len(collected_sessions) >= sessions_needed:
+        break
+
+    except Exception:
+      continue
+    finally:
+      time.sleep(0.25)
+
+  if not collected_sessions:
+    return {sym: "NA" for sym in target_symbols}
+
+  # Reverse so order is chronological: oldest of the 3 -> latest trading day
+  collected_sessions.reverse()
+
+  result = {}
+  for sym in target_symbols:
+    vals = [d_map.get(sym, "NA") for (_, d_map) in collected_sessions]
+    result[sym] = " | ".join(vals)
+
+  return result
+
+
+# -------------------------------------------------------------
+# 3. RUN MERGED SCANNER, ATTACH 3D DELIVERY % & UPDATE SHEETS
+# -------------------------------------------------------------
+ready_items = []
+choch_vol_items = []
 t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
   r1, r2 = scan_symbol_merged(sym)
   if r1 is not None:
-    ready_rows.append(r1)
+    ready_items.append(r1)
   if r2 is not None:
-    choch_vol_rows.append(r2)
+    choch_vol_items.append(r2)
 
   if i % PROGRESS_EVERY == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
-        f"⏳ Progress: {i}/{total_stocks} stocks | Ready: {len(ready_rows)}"
-        f" | CHoCH+10DVol: {len(choch_vol_rows)} | Elapsed: {elapsed}s",
+        f"⏳ Progress: {i}/{total_stocks} stocks | Ready: {len(ready_items)}"
+        f" | CHoCH+10DVol: {len(choch_vol_items)} | Elapsed: {elapsed}s",
         flush=True,
     )
+
+matched_symbols = {item["symbol"] for item in ready_items} | {
+    item["symbol"] for item in choch_vol_items
+}
+print(
+    f"📥 Fetching {DELIV_SESSIONS_COUNT}D NSE Bhavcopy delivery % for"
+    f" {len(matched_symbols)} matched stocks...",
+    flush=True,
+)
+deliv_3d_map = fetch_3d_delivery_map(
+    matched_symbols, sessions_needed=DELIV_SESSIONS_COUNT
+)
+
+if ready_items:
+  ready_items.sort(key=lambda x: x["sort_key"])
+if choch_vol_items:
+  choch_vol_items.sort(key=lambda x: x["sort_key"], reverse=True)
+
+ready_rows = [
+    item["row_prefix"]
+    + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
+    for item in ready_items
+]
+choch_vol_rows = [
+    item["row_prefix"]
+    + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
+    for item in choch_vol_items
+]
 
 cols_ready = [
     "Symbol",
@@ -491,6 +624,7 @@ cols_ready = [
     "Swing_High_Date",
     "Pullback_Conf_Date",
     "Avg_Turnover_Cr",
+    "Deliv_%_3D",
     "TradingView",
 ]
 
@@ -505,13 +639,9 @@ cols_choch = [
     "Vol_vs_10DMax_X",
     "Vol_BO_Candle_High",
     "Avg_Turnover_Cr",
+    "Deliv_%_3D",
     "TradingView",
 ]
-
-if ready_rows:
-  ready_rows.sort(key=lambda r: (0 if r[1] == "READY_GTT_NOW" else 1, r[6]))
-if choch_vol_rows:
-  choch_vol_rows.sort(key=lambda r: (r[6], r[7]), reverse=True)
 
 
 def write_tab(ws, title_banner: str, headers: list, rows: list):
@@ -546,13 +676,4 @@ try:
   )
   write_tab(
       ws_choch,
-      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | "
-      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
-      cols_choch,
-      choch_vol_rows,
-  )
-  print(f"✅ Updated '{CHOCH_VOL_TAB}' ({len(choch_vol_rows)} rows)!", flush=True)
-
-except Exception as e:
-  print(f"❌ Sheet update error: {e}", flush=True)
-    
+      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10
