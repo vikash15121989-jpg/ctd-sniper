@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import io
 import json
@@ -41,10 +43,7 @@ NSE_HEADERS = {
     "Accept": "*/*",
 }
 
-print(
-    "=== CTD_SNIPER MERGED LIVE RUNNER + 3D NSE BHAVCOPY DELIVERY % ===",
-    flush=True,
-)
+print("CTD_SNIPER MERGED LIVE RUNNER + 3D NSE BHAVCOPY DELIVERY %", flush=True)
 
 # -------------------------------------------------------------
 # 1. GOOGLE SHEETS CONNECTION & STOCK-ONLY WATCHLIST LOAD
@@ -112,9 +111,9 @@ try:
   STOCKS = list(
       dict.fromkeys([s.strip().upper() for s in raw if is_equity_stock(s)])
   )
-  print(f"✅ Loaded {len(STOCKS)} equity stocks.", flush=True)
+  print("Loaded equity stocks:", len(STOCKS), flush=True)
 except Exception as e:
-  print(f"❌ Google Sheet Connection Error: {e}", flush=True)
+  print("Google Sheet Connection Error:", e, flush=True)
   STOCKS = []
 
 
@@ -123,13 +122,6 @@ def get_confirmed_weekly_swing_high(
     pullback_break_mode: str = "close",
     require_ll_lh: bool = True,
 ):
-  """
-  Finds the latest confirmed Weekly Swing High on direct 1wk data without look-ahead:
-  1. Prior downtrend context (`LL` + `LH`) on weekly candles.
-  2. Candidate weekly swing high `h_idx`.
-  3. Last selling candle (`Close < Open`) around `h_idx`; pullback is valid ONLY
-     when a subsequent candle breaks `lows[last_sell_idx]`.
-  """
   if df_w is None or df_w.empty or len(df_w) < 6:
     return None, None, None, None, None
 
@@ -200,7 +192,6 @@ def get_confirmed_weekly_swing_high(
 def scan_ready_for_tomorrow(
     sym_clean: str, df_d: pd.DataFrame, df_w: pd.DataFrame, avg_to: float
 ):
-  """Logic 1: Weekly LL/LH -> Sell Low Break -> SH Entry & Structural SL."""
   if len(df_w) < 8 or len(df_d) < LOOKBACK_20D + 2:
     return None
 
@@ -283,13 +274,6 @@ def scan_weekly_3l3r_choch_10d_vol(
     dates: pd.DatetimeIndex,
     avg_to: float,
 ):
-  """
-  Logic 2: Direct 1wk 3L+3R Downtrend Swing High CHoCH + >10D Max Volume.
-  - Finds a weekly swing high (`wk_sh_price`) in a downtrend (`LL` + `LH`).
-  - Checks that `CHoCH` occurred (`High >= wk_sh_price`, touch or close) after confirmation.
-  - Excludes stocks that ran away into an extended uptrend (`cmp_price > wk_sh_price * (1 + MAX_ABOVE_SH_PCT)`).
-  - Ensures the low formed after `wk_sh_price` (`post_sh_low`) was NOT broken downward (`no bearish BoS`).
-  """
   n_d = len(df_d)
   n_w = len(df_w)
   lr = PIVOT_LR_WEEKLY
@@ -474,11 +458,9 @@ def scan_symbol_merged(symbol: str):
 # -------------------------------------------------------------
 # 2. NSE BHAVCOPY 3-DAY DELIVERY % FETCHER FOR MATCHED STOCKS
 # -------------------------------------------------------------
-def fetch_3d_delivery_map(target_symbols: set[str], sessions_needed: int = 3) -> dict[str, str]:
-  """
-  Downloads recent daily NSE full bhavcopies (`sec_bhavdata_full_DDMMYYYY.csv`)
-  and returns {SYMBOL: "D-2% | D-1% | D%"} for the latest `sessions_needed` trading days.
-  """
+def fetch_3d_delivery_map(
+    target_symbols: set[str], sessions_needed: int = 3
+) -> dict[str, str]:
   if not target_symbols:
     return {}
 
@@ -495,7 +477,10 @@ def fetch_3d_delivery_map(target_symbols: set[str], sessions_needed: int = 3) ->
       continue
 
     ddmmyyyy = dt.strftime("%d%m%Y")
-    url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+    url = (
+        "https://nsearchives.nseindia.com/products/content/"
+        f"sec_bhavdata_full_{ddmmyyyy}.csv"
+    )
 
     try:
       resp = session.get(url, timeout=12)
@@ -579,7 +564,7 @@ for i, sym in enumerate(STOCKS, start=1):
   if i % PROGRESS_EVERY == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
-        f"⏳ Progress: {i}/{total_stocks} stocks | Ready: {len(ready_items)}"
+        f"Progress: {i}/{total_stocks} | Ready: {len(ready_items)}"
         f" | CHoCH+10DVol: {len(choch_vol_items)} | Elapsed: {elapsed}s",
         flush=True,
     )
@@ -588,7 +573,7 @@ matched_symbols = {item["symbol"] for item in ready_items} | {
     item["symbol"] for item in choch_vol_items
 }
 print(
-    f"📥 Fetching {DELIV_SESSIONS_COUNT}D NSE Bhavcopy delivery % for"
+    f"Fetching {DELIV_SESSIONS_COUNT}D NSE Bhavcopy delivery % for"
     f" {len(matched_symbols)} matched stocks...",
     flush=True,
 )
@@ -651,20 +636,22 @@ def write_tab(ws, title_banner: str, headers: list, rows: list):
 
 try:
   titles = [x.title for x in sh.worksheets()]
+  run_ts = datetime.now(IST).strftime("%d-%b-%Y %I:%M %p IST")
 
   ws_ready = (
       sh.worksheet(READY_TAB)
       if READY_TAB in titles
-      else sh.add_worksheet(READY_TAB, max(1000, len(ready_rows) + 20), len(cols_ready))
+      else sh.add_worksheet(
+          READY_TAB, max(1000, len(ready_rows) + 20), len(cols_ready)
+      )
   )
   write_tab(
       ws_ready,
-      f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | "
-      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
+      f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | {run_ts}",
       cols_ready,
       ready_rows,
   )
-  print(f"✅ Updated '{READY_TAB}' ({len(ready_rows)} rows)!", flush=True)
+  print("Updated tab:", READY_TAB, "| rows:", len(ready_rows), flush=True)
 
   ws_choch = (
       sh.worksheet(CHOCH_VOL_TAB)
@@ -675,9 +662,12 @@ try:
   )
   write_tab(
       ws_choch,
-      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | "
-      f"{datetime.now(IST).strftime('%d-%b-%Y %I:%M %p IST')}",
+      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | {run_ts}",
       cols_choch,
       choch_vol_rows,
   )
-  print(f"✅ Updated '{CHOC
+  print("Updated tab:", CHOCH_VOL_TAB, "| rows:", len(choch_vol_rows), flush=True)
+
+except Exception as e:
+  print("Sheet update error:", e, flush=True)
+        
