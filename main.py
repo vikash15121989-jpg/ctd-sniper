@@ -15,23 +15,18 @@ import yfinance as yf
 IST = pytz.timezone("Asia/Kolkata")
 LOOKBACK_20D = 20
 MIN_TURNOVER = 40_000_000        # ₹4 Cr minimum 20D avg turnover
-MAX_RISK_PCT = 0.12              # Max 12% risk cap from entry to SL
-FIXED_TARGET_PCT = 4.0           # Primary target % from backtest
-MAX_CHASE_ABOVE_SH = 0.015       # Max 1.5% above sh_price for immediate GTT readiness
-MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above SL
-
 VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
-MAX_ABOVE_SH_PCT = 0.06          # Exclude stocks that ran away into an extended uptrend
-MAX_BELOW_SH_PCT = 0.15          # Allow pullback/retest below SH as long as post-SH low & structure hold
 PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
-RECENT_VOL_BO_DAYS = 21          # Keep active >10D max vol setups within 21 trading days
+PAUSE_DAYS_MIN = 1               # Minimum 1 day after BO without breaking BO high
+PAUSE_DAYS_MAX = 2               # Up to 2 days after BO without breaking BO high
+MAX_DAYS_SINCE_BO = 10           # Keep recent active setups within 10 trading days of BO
+MAX_ABOVE_BO_HIGH_PCT = 0.05     # Exclude setups that ran >5% above BO high
 DELIV_SESSIONS_COUNT = 3         # Last 3 trading days delivery % from NSE bhavcopy
 PROGRESS_EVERY = 25
 
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-READY_TAB = "Ready For Tomorrow"
-CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
+OUTPUT_TAB = "WK_3L3R_10DVOL_PAUSE"
 
 NSE_HEADERS = {
     "User-Agent": (
@@ -117,292 +112,25 @@ except Exception as e:
   STOCKS = []
 
 
-def get_confirmed_weekly_swing_high(
-    df_w: pd.DataFrame,
-    pullback_break_mode: str = "close",
-    require_ll_lh: bool = True,
-):
-  if df_w is None or df_w.empty or len(df_w) < 6:
-    return None, None, None, None, None
-
-  opens = df_w["Open"].values.astype(float)
+# -------------------------------------------------------------
+# NEW SCAN LOGIC: WEEKLY 3L+3R SWING + >10D MAX VOL + 1-2D PAUSE
+# -------------------------------------------------------------
+def find_weekly_3l3r_swing_highs(df_w: pd.DataFrame) -> list[dict]:
   highs = df_w["High"].values.astype(float)
-  lows = df_w["Low"].values.astype(float)
-  closes = df_w["Close"].values.astype(float)
   dates = df_w.index
-
-  local_highs = []
-  local_lows = []
-  for j in range(1, len(df_w) - 1):
-    if highs[j] > highs[j - 1] and highs[j] >= highs[j + 1]:
-      local_highs.append((j, float(highs[j])))
-    if lows[j] < lows[j - 1] and lows[j] <= lows[j + 1]:
-      local_lows.append((j, float(lows[j])))
-
-  confirmed_result = (None, None, None, None, None)
-
-  for h_idx in range(2, len(df_w) - 1):
-    sh_price = float(highs[h_idx])
-    if not (sh_price > highs[h_idx - 1] and sh_price >= highs[h_idx + 1]):
-      continue
-
-    if require_ll_lh:
-      prior_hs = [val for (idx_h, val) in local_highs if idx_h < h_idx]
-      prior_ls = [val for (idx_l, val) in local_lows if idx_l < h_idx]
-      if len(prior_hs) < 2 or len(prior_ls) < 2:
-        continue
-      has_lh = prior_hs[-1] < prior_hs[-2]
-      has_ll = prior_ls[-1] < prior_ls[-2]
-      if not (has_lh and has_ll):
-        continue
-
-    last_sell_idx = None
-    for s in range(h_idx, max(-1, h_idx - 5), -1):
-      if closes[s] < opens[s]:
-        last_sell_idx = s
-        break
-    if last_sell_idx is None:
-      continue
-
-    sell_low = float(lows[last_sell_idx])
-
-    conf_idx = None
-    for p in range(h_idx + 1, len(df_w)):
-      broke_sell_low = (
-          (float(closes[p]) < sell_low)
-          if pullback_break_mode == "close"
-          else (float(lows[p]) < sell_low)
-      )
-      if broke_sell_low:
-        conf_idx = p
-        break
-
-    if conf_idx is not None:
-      confirmed_result = (
-          round(sh_price, 2),
-          h_idx,
-          conf_idx,
-          dates[h_idx],
-          dates[conf_idx],
-      )
-
-  return confirmed_result
-
-
-def scan_ready_for_tomorrow(
-    sym_clean: str, df_d: pd.DataFrame, df_w: pd.DataFrame, avg_to: float
-):
-  if len(df_w) < 8 or len(df_d) < LOOKBACK_20D + 2:
-    return None
-
-  sh_price, h_idx, conf_idx, sh_dt, conf_dt = get_confirmed_weekly_swing_high(
-      df_w
-  )
-  if sh_price is None or conf_idx is None:
-    return None
-
-  w_lows = df_w["Low"].values.astype(float)
-  w_closes = df_w["Close"].values.astype(float)
-  last_w_idx = len(df_w) - 1
-
-  if last_w_idx <= conf_idx:
-    return None
-
-  crossed_now_or_recently = (
-      float(w_closes[last_w_idx]) > sh_price
-      or (
-          last_w_idx >= 1
-          and float(w_closes[last_w_idx - 1]) <= sh_price
-          and float(w_closes[last_w_idx]) > sh_price
-      )
-  )
-  if not crossed_now_or_recently:
-    return None
-
-  cmp_price = round(float(df_d["Close"].iloc[-1]), 2)
-  entry_price = round(float(sh_price), 2)
-
-  sl_ref_low = float(np.min(w_lows[conf_idx : last_w_idx + 1]))
-  sl_price = round(min(sl_ref_low, float(w_lows[last_w_idx])) * 0.995, 2)
-  if sl_price >= entry_price:
-    sl_price = round(entry_price * 0.95, 2)
-
-  if cmp_price <= sl_price:
-    return None
-
-  risk_pct = ((entry_price - sl_price) / entry_price) * 100.0
-  if risk_pct <= 0 or (risk_pct / 100.0) > MAX_RISK_PCT:
-    return None
-
-  if entry_price <= cmp_price <= entry_price * (1.0 + MAX_CHASE_ABOVE_SH):
-    status = "READY_GTT_NOW"
-  elif entry_price * (1.0 - MAX_BELOW_SH_WATCH) <= cmp_price < entry_price:
-    status = "WATCH_SH_CROSS"
-  else:
-    return None
-
-  tp_4pct = round(entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2)
-  avg_to_cr = round(avg_to / 10_000_000.0, 2)
-
-  return {
-      "symbol": sym_clean,
-      "sort_key": (0 if status == "READY_GTT_NOW" else 1, round(risk_pct, 2)),
-      "row_prefix": [
-          sym_clean,
-          status,
-          cmp_price,
-          entry_price,
-          sl_price,
-          tp_4pct,
-          round(risk_pct, 2),
-          sh_dt.strftime("%Y-%m-%d"),
-          conf_dt.strftime("%Y-%m-%d"),
-          avg_to_cr,
-      ],
-      "tv_cell": make_tv_hyperlink(sym_clean),
-  }
-
-
-def scan_weekly_3l3r_choch_10d_vol(
-    sym_clean: str,
-    df_d: pd.DataFrame,
-    df_w: pd.DataFrame,
-    highs: np.ndarray,
-    lows: np.ndarray,
-    closes: np.ndarray,
-    vols: np.ndarray,
-    dates: pd.DatetimeIndex,
-    avg_to: float,
-):
-  n_d = len(df_d)
-  n_w = len(df_w)
   lr = PIVOT_LR_WEEKLY
-  if n_d < 60 or n_w < (lr * 2 + 4):
-    return None
+  pivots = []
 
-  w_highs = df_w["High"].values.astype(float)
-  w_lows = df_w["Low"].values.astype(float)
-  w_dates = df_w.index
-
-  wk_sh_list = []
-  wk_sl_list = []
-
-  for i in range(lr, n_w - lr):
-    if w_highs[i] > np.max(w_highs[i - lr : i]) and w_highs[i] >= np.max(
-        w_highs[i + 1 : i + lr + 1]
-    ):
-      wk_sh_list.append((i, i + lr, float(w_highs[i])))
-    if w_lows[i] < np.min(w_lows[i - lr : i]) and w_lows[i] <= np.min(
-        w_lows[i + 1 : i + lr + 1]
-    ):
-      wk_sl_list.append((i, i + lr, float(w_lows[i])))
-
-  dt_wk_sh_candidates = []
-  for h_idx, h_conf_idx, sh_price in wk_sh_list:
-    prior_hs = [val for (idx_h, _, val) in wk_sh_list if idx_h < h_idx]
-    prior_ls = [val for (idx_l, _, val) in wk_sl_list if idx_l < h_idx]
-    if len(prior_hs) < 2 or len(prior_ls) < 2:
-      continue
-    if not (prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]):
-      continue
-
-    subsequent_ls = [
-        (idx_l, val) for (idx_l, _, val) in wk_sl_list if idx_l > h_idx
-    ]
-    if not subsequent_ls:
-      continue
-    if subsequent_ls[-1][1] >= prior_ls[-1]:
-      continue
-
-    dt_wk_sh_candidates.append((h_idx, h_conf_idx, sh_price))
-
-  if not dt_wk_sh_candidates:
-    return None
-
-  h_idx, h_conf_idx, wk_sh_price = dt_wk_sh_candidates[-1]
-  wk_sh_dt = w_dates[h_idx]
-
-  newer_dt_after = [cand for cand in dt_wk_sh_candidates if cand[0] > h_idx]
-  if newer_dt_after:
-    return None
-
-  conf_w_dt = w_dates[h_conf_idx]
-  search_d_start = int(np.searchsorted(dates, conf_w_dt, side="right"))
-  if search_d_start < 0 or search_d_start >= n_d:
-    return None
-
-  choch_d_idx = None
-  for d_i in range(search_d_start, n_d):
-    if highs[d_i] >= wk_sh_price:
-      choch_d_idx = d_i
-      break
-
-  if choch_d_idx is None:
-    return None
-
-  post_sh_d_start = int(np.searchsorted(dates, wk_sh_dt, side="right"))
-  if post_sh_d_start < n_d - 1:
-    post_sh_low = float(np.min(lows[post_sh_d_start:-1]))
-    if float(np.min(lows[post_sh_d_start:])) < post_sh_low or closes[-1] < post_sh_low:
-      return None
-
-  if h_idx + 1 < n_w:
-    prior_wk_lows = w_lows[h_idx + 1 : n_w]
-    if len(prior_wk_lows) >= 2:
-      earlier_min_low = float(np.min(prior_wk_lows[:-1]))
-      if float(np.min(prior_wk_lows)) < earlier_min_low:
-        return None
-
-  cmp_price = round(float(closes[-1]), 2)
-  if cmp_price > wk_sh_price * (1.0 + MAX_ABOVE_SH_PCT):
-    return None
-  if cmp_price < wk_sh_price * (1.0 - MAX_BELOW_SH_PCT):
-    return None
-
-  vol_10d_bo_idx = None
-  search_vol_start = max(choch_d_idx, VOL_LOOKBACK)
-  for b in range(n_d - 1, search_vol_start - 1, -1):
-    max_10d_vol = float(np.max(vols[b - VOL_LOOKBACK : b]))
-    if vols[b] > max_10d_vol and vols[b] > 0:
-      vol_10d_bo_idx = b
-      break
-
-  if vol_10d_bo_idx is None:
-    return None
-
-  days_since_vol_bo = (n_d - 1) - vol_10d_bo_idx
-  if days_since_vol_bo > RECENT_VOL_BO_DAYS:
-    return None
-
-  choch_age_td = (n_d - 1) - choch_d_idx
-  max_10d_prev = float(np.max(vols[vol_10d_bo_idx - VOL_LOOKBACK : vol_10d_bo_idx]))
-  vol_multiple = round(float(vols[vol_10d_bo_idx]) / max(1.0, max_10d_prev), 2)
-  bo_candle_high = round(float(highs[vol_10d_bo_idx]), 2)
-  avg_to_cr = round(avg_to / 10_000_000.0, 2)
-
-  status = (
-      "TODAY_10D_VOL_BO"
-      if days_since_vol_bo == 0
-      else f"CHOCH_{choch_age_td}TD_VOL_{days_since_vol_bo}TDA"
-  )
-
-  return {
-      "symbol": sym_clean,
-      "sort_key": (dates[vol_10d_bo_idx], vol_multiple),
-      "row_prefix": [
-          sym_clean,
-          status,
-          cmp_price,
-          round(wk_sh_price, 2),
-          wk_sh_dt.strftime("%Y-%m-%d"),
-          dates[choch_d_idx].strftime("%Y-%m-%d"),
-          dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
-          vol_multiple,
-          bo_candle_high,
-          avg_to_cr,
-      ],
-      "tv_cell": make_tv_hyperlink(sym_clean),
-  }
+  for i in range(lr, len(df_w) - lr):
+    left_max = float(np.max(highs[i - lr : i]))
+    right_max = float(np.max(highs[i + 1 : i + lr + 1]))
+    if highs[i] > left_max and highs[i] >= right_max:
+      pivots.append({
+          "sh_price": float(highs[i]),
+          "sh_date": dates[i],
+          "conf_date": dates[i + lr],
+      })
+  return pivots
 
 
 def scan_symbol_merged(symbol: str):
@@ -432,27 +160,87 @@ def scan_symbol_merged(symbol: str):
     df_d = normalize_ohlcv(df_d_raw, require_volume=True)
     df_w = normalize_ohlcv(df_w_raw, require_volume=False)
 
-    if df_d.empty or df_w.empty or len(df_d) < LOOKBACK_20D + 2:
-      return None, None
+    if df_d.empty or df_w.empty or len(df_d) < 40 or len(df_w) < (PIVOT_LR_WEEKLY * 2 + 3):
+      return None
 
     df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
     avg_to = float(df_d["Turnover"].tail(LOOKBACK_20D).mean())
     if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
-      return None, None
+      return None
+
+    pivots = find_weekly_3l3r_swing_highs(df_w)
+    if not pivots:
+      return None
 
     highs = df_d["High"].values.astype(float)
     lows = df_d["Low"].values.astype(float)
     closes = df_d["Close"].values.astype(float)
     vols = df_d["Volume"].values.astype(float)
     dates = df_d.index
+    n_d = len(df_d)
 
-    row_ready = scan_ready_for_tomorrow(sym_clean, df_d, df_w, avg_to)
-    row_choch_vol = scan_weekly_3l3r_choch_10d_vol(
-        sym_clean, df_d, df_w, highs, lows, closes, vols, dates, avg_to
-    )
-    return row_ready, row_choch_vol
+    for p in reversed(pivots):
+      sh_price = p["sh_price"]
+      start_idx = max(int(np.searchsorted(dates, p["conf_date"], side="right")), VOL_LOOKBACK)
+      min_bo_idx = max(start_idx, (n_d - 1) - MAX_DAYS_SINCE_BO)
+      max_bo_idx = (n_d - 1) - PAUSE_DAYS_MIN
+
+      for bo_idx in range(max_bo_idx, min_bo_idx - 1, -1):
+        prev_10d_max_vol = float(np.max(vols[bo_idx - VOL_LOOKBACK : bo_idx]))
+        if prev_10d_max_vol <= 0:
+          continue
+
+        if not (highs[bo_idx] > sh_price and vols[bo_idx] > prev_10d_max_vol):
+          continue
+
+        bo_high = float(highs[bo_idx])
+        days_after_bo = (n_d - 1) - bo_idx
+        check_pause_days = min(PAUSE_DAYS_MAX, days_after_bo)
+        if check_pause_days < PAUSE_DAYS_MIN:
+          continue
+
+        if any(highs[bo_idx + k] > bo_high for k in range(1, check_pause_days + 1)):
+          continue
+
+        cmp_price = round(float(closes[-1]), 2)
+        if cmp_price > bo_high * (1.0 + MAX_ABOVE_BO_HIGH_PCT):
+          continue
+
+        subsequent_max_high = float(np.max(highs[bo_idx + 1 :]))
+        if subsequent_max_high <= bo_high:
+          status = f"PAUSE_{days_after_bo}D_ENTRY_AT_BO_HIGH"
+          priority = 0
+        else:
+          status = f"TRIGGERED_AFTER_{check_pause_days}D_PAUSE"
+          priority = 1
+
+        vol_multiple = round(float(vols[bo_idx]) / prev_10d_max_vol, 2)
+        entry_price = round(bo_high, 2)
+        ref_sl_low = round(float(np.min(lows[bo_idx:])) * 0.995, 2)
+        avg_to_cr = round(avg_to / 10_000_000.0, 2)
+
+        return {
+            "symbol": sym_clean,
+            "sort_key": (priority, -bo_idx, -vol_multiple),
+            "row_prefix": [
+                sym_clean,
+                status,
+                cmp_price,
+                entry_price,
+                ref_sl_low,
+                round(sh_price, 2),
+                p["sh_date"].strftime("%Y-%m-%d"),
+                dates[bo_idx].strftime("%Y-%m-%d"),
+                days_after_bo,
+                vol_multiple,
+                avg_to_cr,
+            ],
+            "tv_cell": make_tv_hyperlink(sym_clean),
+        }
+
+    return None
   except Exception:
-    return None, None
+    return None
 
 
 # -------------------------------------------------------------
@@ -547,31 +335,26 @@ def fetch_3d_delivery_map(
 
 
 # -------------------------------------------------------------
-# 3. RUN MERGED SCANNER, ATTACH 3D DELIVERY % & UPDATE SHEETS
+# 3. RUN SCANNER, ATTACH 3D DELIVERY % & UPDATE GOOGLE SHEET
 # -------------------------------------------------------------
-ready_items = []
-choch_vol_items = []
+matched_items = []
 t0 = time.time()
 total_stocks = len(STOCKS)
 
 for i, sym in enumerate(STOCKS, start=1):
-  r1, r2 = scan_symbol_merged(sym)
-  if r1 is not None:
-    ready_items.append(r1)
-  if r2 is not None:
-    choch_vol_items.append(r2)
+  res = scan_symbol_merged(sym)
+  if res is not None:
+    matched_items.append(res)
 
   if i % PROGRESS_EVERY == 0 or i == total_stocks:
     elapsed = round(time.time() - t0, 1)
     print(
-        f"Progress: {i}/{total_stocks} | Ready: {len(ready_items)}"
-        f" | CHoCH+10DVol: {len(choch_vol_items)} | Elapsed: {elapsed}s",
+        f"Progress: {i}/{total_stocks} | Matched: {len(matched_items)}"
+        f" | Elapsed: {elapsed}s",
         flush=True,
     )
 
-matched_symbols = {item["symbol"] for item in ready_items} | {
-    item["symbol"] for item in choch_vol_items
-}
+matched_symbols = {item["symbol"] for item in matched_items}
 print(
     f"Fetching {DELIV_SESSIONS_COUNT}D NSE Bhavcopy delivery % for"
     f" {len(matched_symbols)} matched stocks...",
@@ -581,47 +364,26 @@ deliv_3d_map = fetch_3d_delivery_map(
     matched_symbols, sessions_needed=DELIV_SESSIONS_COUNT
 )
 
-if ready_items:
-  ready_items.sort(key=lambda x: x["sort_key"])
-if choch_vol_items:
-  choch_vol_items.sort(key=lambda x: x["sort_key"], reverse=True)
+if matched_items:
+  matched_items.sort(key=lambda x: x["sort_key"])
 
-ready_rows = [
+output_rows = [
     item["row_prefix"]
     + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
-    for item in ready_items
-]
-choch_vol_rows = [
-    item["row_prefix"]
-    + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
-    for item in choch_vol_items
+    for item in matched_items
 ]
 
-cols_ready = [
+cols_output = [
     "Symbol",
     "Status",
     "CMP",
-    "Entry_Price",
-    "SL_Price",
-    "Target_4Pct",
-    "Risk_%",
-    "Swing_High_Date",
-    "Pullback_Conf_Date",
-    "Avg_Turnover_Cr",
-    "Deliv_%_3D",
-    "TradingView",
-]
-
-cols_choch = [
-    "Symbol",
-    "Status",
-    "CMP",
-    "Wk_3L3R_CHoCH_SH",
+    "Entry_BO_High",
+    "Ref_SL_Low",
+    "Wk_3L3R_SH",
     "Wk_SH_Date",
-    "CHoCH_Cross_Date",
-    "10D_MaxVol_Date",
+    "BO_Date",
+    "Days_Since_BO",
     "Vol_vs_10DMax_X",
-    "Vol_BO_Candle_High",
     "Avg_Turnover_Cr",
     "Deliv_%_3D",
     "TradingView",
@@ -638,36 +400,21 @@ try:
   titles = [x.title for x in sh.worksheets()]
   run_ts = datetime.now(IST).strftime("%d-%b-%Y %I:%M %p IST")
 
-  ws_ready = (
-      sh.worksheet(READY_TAB)
-      if READY_TAB in titles
+  ws_out = (
+      sh.worksheet(OUTPUT_TAB)
+      if OUTPUT_TAB in titles
       else sh.add_worksheet(
-          READY_TAB, max(1000, len(ready_rows) + 20), len(cols_ready)
+          OUTPUT_TAB, max(1000, len(output_rows) + 20), len(cols_output)
       )
   )
   write_tab(
-      ws_ready,
-      f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | {run_ts}",
-      cols_ready,
-      ready_rows,
+      ws_out,
+      f"WEEKLY 3L+3R SWING + >10D MAX VOL + 1-2D PAUSE (MIN 4CR) | {run_ts}",
+      cols_output,
+      output_rows,
   )
-  print("Updated tab:", READY_TAB, "| rows:", len(ready_rows), flush=True)
-
-  ws_choch = (
-      sh.worksheet(CHOCH_VOL_TAB)
-      if CHOCH_VOL_TAB in titles
-      else sh.add_worksheet(
-          CHOCH_VOL_TAB, max(1000, len(choch_vol_rows) + 20), len(cols_choch)
-      )
-  )
-  write_tab(
-      ws_choch,
-      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | {run_ts}",
-      cols_choch,
-      choch_vol_rows,
-  )
-  print("Updated tab:", CHOCH_VOL_TAB, "| rows:", len(choch_vol_rows), flush=True)
+  print("Updated tab:", OUTPUT_TAB, "| rows:", len(output_rows), flush=True)
 
 except Exception as e:
   print("Sheet update error:", e, flush=True)
-        
+    
