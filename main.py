@@ -1,31 +1,53 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+import io
 import json
 import os
 import time
 import gspread
 import numpy as np
 import pandas as pd
+import pytz
+import requests
 import yfinance as yf
 
-# ---------------- SETTINGS ----------------
+IST = pytz.timezone("Asia/Kolkata")
+LOOKBACK_20D = 20
+MIN_TURNOVER = 40_000_000        # ₹4 Cr minimum 20D avg turnover
+MAX_RISK_PCT = 0.12              # Max 12% risk cap from entry to SL
+FIXED_TARGET_PCT = 4.0           # Primary target % from backtest
+MAX_CHASE_ABOVE_SH = 0.015       # Max 1.5% above sh_price for immediate GTT readiness
+MAX_BELOW_SH_WATCH = 0.05        # Watch if within 5% below sh_price and above SL
+
+VOL_LOOKBACK = 10                # Volume > last 10 trading days max volume
+MAX_ABOVE_SH_PCT = 0.06          # Exclude stocks that ran away into an extended uptrend
+MAX_BELOW_SH_PCT = 0.15          # Allow pullback/retest below SH as long as post-SH low & structure hold
+PIVOT_LR_WEEKLY = 3              # 3L + 3R on direct 1wk candles
+RECENT_VOL_BO_DAYS = 21          # Keep active >10D max vol setups within 21 trading days
+DELIV_SESSIONS_COUNT = 3         # Last 3 trading days delivery % from NSE bhavcopy
+PROGRESS_EVERY = 25
+
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
+READY_TAB = "Ready For Tomorrow"
+CHOCH_VOL_TAB = "WK_3L3R_CHOCH_10D_VOL"
 
-PERIOD = "3y"
-LOOKBACK_20D = 20
-MIN_TURNOVER = 40_000_000      # ₹4 Cr minimum 20D avg turnover
-VOL_LOOKBACK = 10              # Volume > last 10 trading days max volume
-PIVOT_LR_WEEKLY = 3            # 3L + 3R weekly swing high
-PAUSE_DAYS_MAX = 2             # 1-2 days after BO where BO high is not broken
-MAX_FILL_WAIT_DAYS = 5         # Days after pause window to wait for entry at BO high
-MAX_HOLD_DAYS = 15             # Forward trading days after entry
-PROGRESS_EVERY = 50
-SLEEP_BETWEEN_STOCKS = 0.10    # Helps avoid Yahoo Finance rate limits on large lists
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.nseindia.com/",
+    "Accept": "*/*",
+}
 
-# Kis % profit pe kitna win rate aaya
-TARGET_PCT_LADDER = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+print("CTD_SNIPER MERGED LIVE RUNNER + 3D NSE BHAVCOPY DELIVERY %", flush=True)
 
+# -------------------------------------------------------------
+# 1. GOOGLE SHEETS CONNECTION & STOCK-ONLY WATCHLIST LOAD
+# -------------------------------------------------------------
 NON_STOCK_KEYWORDS = (
     "BEES",
     "ETF",
@@ -65,210 +87,587 @@ def is_equity_stock(symbol: str) -> bool:
   return True
 
 
-def load_watchlist_from_ctd_sniper() -> list[str]:
-  gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
-  sh = gc.open(SHEET_NAME)
-  raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
-  stocks = []
-  seen = set()
-  for s in raw:
-    if not is_equity_stock(s):
-      continue
-    sym_clean = clean_symbol(s)
-    if sym_clean not in seen:
-      seen.add(sym_clean)
-      stocks.append(sym_clean)
-  return stocks
+def make_tv_hyperlink(sym_clean: str) -> str:
+  url = f"https://in.tradingview.com/chart/?symbol=NSE:{sym_clean}"
+  return f'=HYPERLINK("{url}", "{sym_clean} Chart")'
 
 
-def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+def normalize_ohlcv(df: pd.DataFrame, require_volume: bool = True) -> pd.DataFrame:
   if df is None or df.empty:
     return pd.DataFrame()
   if isinstance(df.columns, pd.MultiIndex):
     df.columns = df.columns.get_level_values(0)
-  df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+  req_cols = ["Open", "High", "Low", "Close"] + (["Volume"] if require_volume else [])
+  df = df.dropna(subset=req_cols).copy()
   if df.index.tz is not None:
     df.index = df.index.tz_localize(None)
   return df
 
 
-def find_weekly_3l3r_swing_highs(df_w: pd.DataFrame) -> list[dict]:
+try:
+  gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
+  sh = gc.open(SHEET_NAME)
+  raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
+  STOCKS = list(
+      dict.fromkeys([s.strip().upper() for s in raw if is_equity_stock(s)])
+  )
+  print("Loaded equity stocks:", len(STOCKS), flush=True)
+except Exception as e:
+  print("Google Sheet Connection Error:", e, flush=True)
+  STOCKS = []
+
+
+def get_confirmed_weekly_swing_high(
+    df_w: pd.DataFrame,
+    pullback_break_mode: str = "close",
+    require_ll_lh: bool = True,
+):
+  if df_w is None or df_w.empty or len(df_w) < 6:
+    return None, None, None, None, None
+
+  opens = df_w["Open"].values.astype(float)
   highs = df_w["High"].values.astype(float)
+  lows = df_w["Low"].values.astype(float)
+  closes = df_w["Close"].values.astype(float)
   dates = df_w.index
+
+  local_highs = []
+  local_lows = []
+  for j in range(1, len(df_w) - 1):
+    if highs[j] > highs[j - 1] and highs[j] >= highs[j + 1]:
+      local_highs.append((j, float(highs[j])))
+    if lows[j] < lows[j - 1] and lows[j] <= lows[j + 1]:
+      local_lows.append((j, float(lows[j])))
+
+  confirmed_result = (None, None, None, None, None)
+
+  for h_idx in range(2, len(df_w) - 1):
+    sh_price = float(highs[h_idx])
+    if not (sh_price > highs[h_idx - 1] and sh_price >= highs[h_idx + 1]):
+      continue
+
+    if require_ll_lh:
+      prior_hs = [val for (idx_h, val) in local_highs if idx_h < h_idx]
+      prior_ls = [val for (idx_l, val) in local_lows if idx_l < h_idx]
+      if len(prior_hs) < 2 or len(prior_ls) < 2:
+        continue
+      has_lh = prior_hs[-1] < prior_hs[-2]
+      has_ll = prior_ls[-1] < prior_ls[-2]
+      if not (has_lh and has_ll):
+        continue
+
+    last_sell_idx = None
+    for s in range(h_idx, max(-1, h_idx - 5), -1):
+      if closes[s] < opens[s]:
+        last_sell_idx = s
+        break
+    if last_sell_idx is None:
+      continue
+
+    sell_low = float(lows[last_sell_idx])
+
+    conf_idx = None
+    for p in range(h_idx + 1, len(df_w)):
+      broke_sell_low = (
+          (float(closes[p]) < sell_low)
+          if pullback_break_mode == "close"
+          else (float(lows[p]) < sell_low)
+      )
+      if broke_sell_low:
+        conf_idx = p
+        break
+
+    if conf_idx is not None:
+      confirmed_result = (
+          round(sh_price, 2),
+          h_idx,
+          conf_idx,
+          dates[h_idx],
+          dates[conf_idx],
+      )
+
+  return confirmed_result
+
+
+def scan_ready_for_tomorrow(
+    sym_clean: str, df_d: pd.DataFrame, df_w: pd.DataFrame, avg_to: float
+):
+  if len(df_w) < 8 or len(df_d) < LOOKBACK_20D + 2:
+    return None
+
+  sh_price, h_idx, conf_idx, sh_dt, conf_dt = get_confirmed_weekly_swing_high(
+      df_w
+  )
+  if sh_price is None or conf_idx is None:
+    return None
+
+  w_lows = df_w["Low"].values.astype(float)
+  w_closes = df_w["Close"].values.astype(float)
+  last_w_idx = len(df_w) - 1
+
+  if last_w_idx <= conf_idx:
+    return None
+
+  crossed_now_or_recently = (
+      float(w_closes[last_w_idx]) > sh_price
+      or (
+          last_w_idx >= 1
+          and float(w_closes[last_w_idx - 1]) <= sh_price
+          and float(w_closes[last_w_idx]) > sh_price
+      )
+  )
+  if not crossed_now_or_recently:
+    return None
+
+  cmp_price = round(float(df_d["Close"].iloc[-1]), 2)
+  entry_price = round(float(sh_price), 2)
+
+  sl_ref_low = float(np.min(w_lows[conf_idx : last_w_idx + 1]))
+  sl_price = round(min(sl_ref_low, float(w_lows[last_w_idx])) * 0.995, 2)
+  if sl_price >= entry_price:
+    sl_price = round(entry_price * 0.95, 2)
+
+  if cmp_price <= sl_price:
+    return None
+
+  risk_pct = ((entry_price - sl_price) / entry_price) * 100.0
+  if risk_pct <= 0 or (risk_pct / 100.0) > MAX_RISK_PCT:
+    return None
+
+  if entry_price <= cmp_price <= entry_price * (1.0 + MAX_CHASE_ABOVE_SH):
+    status = "READY_GTT_NOW"
+  elif entry_price * (1.0 - MAX_BELOW_SH_WATCH) <= cmp_price < entry_price:
+    status = "WATCH_SH_CROSS"
+  else:
+    return None
+
+  tp_4pct = round(entry_price * (1.0 + (FIXED_TARGET_PCT / 100.0)), 2)
+  avg_to_cr = round(avg_to / 10_000_000.0, 2)
+
+  return {
+      "symbol": sym_clean,
+      "sort_key": (0 if status == "READY_GTT_NOW" else 1, round(risk_pct, 2)),
+      "row_prefix": [
+          sym_clean,
+          status,
+          cmp_price,
+          entry_price,
+          sl_price,
+          tp_4pct,
+          round(risk_pct, 2),
+          sh_dt.strftime("%Y-%m-%d"),
+          conf_dt.strftime("%Y-%m-%d"),
+          avg_to_cr,
+      ],
+      "tv_cell": make_tv_hyperlink(sym_clean),
+  }
+
+
+def scan_weekly_3l3r_choch_10d_vol(
+    sym_clean: str,
+    df_d: pd.DataFrame,
+    df_w: pd.DataFrame,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    vols: np.ndarray,
+    dates: pd.DatetimeIndex,
+    avg_to: float,
+):
+  n_d = len(df_d)
+  n_w = len(df_w)
   lr = PIVOT_LR_WEEKLY
-  pivots = []
+  if n_d < 60 or n_w < (lr * 2 + 4):
+    return None
 
-  for i in range(lr, len(df_w) - lr):
-    if highs[i] > float(np.max(highs[i - lr : i])) and highs[i] >= float(
-        np.max(highs[i + 1 : i + lr + 1])
+  w_highs = df_w["High"].values.astype(float)
+  w_lows = df_w["Low"].values.astype(float)
+  w_dates = df_w.index
+
+  wk_sh_list = []
+  wk_sl_list = []
+
+  for i in range(lr, n_w - lr):
+    if w_highs[i] > np.max(w_highs[i - lr : i]) and w_highs[i] >= np.max(
+        w_highs[i + 1 : i + lr + 1]
     ):
-      pivots.append({
-          "sh_price": float(highs[i]),
-          "conf_date": dates[i + lr],
-      })
-  return pivots
+      wk_sh_list.append((i, i + lr, float(w_highs[i])))
+    if w_lows[i] < np.min(w_lows[i - lr : i]) and w_lows[i] <= np.min(
+        w_lows[i + 1 : i + lr + 1]
+    ):
+      wk_sl_list.append((i, i + lr, float(w_lows[i])))
 
+  dt_wk_sh_candidates = []
+  for h_idx, h_conf_idx, sh_price in wk_sh_list:
+    prior_hs = [val for (idx_h, _, val) in wk_sh_list if idx_h < h_idx]
+    prior_ls = [val for (idx_l, _, val) in wk_sl_list if idx_l < h_idx]
+    if len(prior_hs) < 2 or len(prior_ls) < 2:
+      continue
+    if not (prior_hs[-1] < prior_hs[-2] and prior_ls[-1] < prior_ls[-2]):
+      continue
 
-def extract_entries_for_symbol(sym_clean: str) -> list[dict]:
-  ticker = f"{sym_clean}.NS"
-  df_d = normalize_ohlcv(
-      yf.download(
-          ticker,
-          period=PERIOD,
-          interval="1d",
-          auto_adjust=False,
-          progress=False,
-          threads=False,
-          timeout=15,
-      )
-  )
-  df_w = normalize_ohlcv(
-      yf.download(
-          ticker,
-          period=PERIOD,
-          interval="1wk",
-          auto_adjust=False,
-          progress=False,
-          threads=False,
-          timeout=15,
-      )
-  )
+    subsequent_ls = [
+        (idx_l, val) for (idx_l, _, val) in wk_sl_list if idx_l > h_idx
+    ]
+    if not subsequent_ls:
+      continue
+    if subsequent_ls[-1][1] >= prior_ls[-1]:
+      continue
 
-  if len(df_d) < 60 or len(df_w) < (PIVOT_LR_WEEKLY * 2 + 3):
-    return []
+    dt_wk_sh_candidates.append((h_idx, h_conf_idx, sh_price))
 
-  df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
-  df_d["AvgTO_20D"] = df_d["Turnover"].rolling(LOOKBACK_20D).mean()
+  if not dt_wk_sh_candidates:
+    return None
 
-  pivots = find_weekly_3l3r_swing_highs(df_w)
-  if not pivots:
-    return []
+  h_idx, h_conf_idx, wk_sh_price = dt_wk_sh_candidates[-1]
+  wk_sh_dt = w_dates[h_idx]
 
-  highs = df_d["High"].values.astype(float)
-  vols = df_d["Volume"].values.astype(float)
-  avg_tos = df_d["AvgTO_20D"].values.astype(float)
-  dates = df_d.index
+  newer_dt_after = [cand for cand in dt_wk_sh_candidates if cand[0] > h_idx]
+  if newer_dt_after:
+    return None
 
-  setups = []
-  seen = set()
+  conf_w_dt = w_dates[h_conf_idx]
+  search_d_start = int(np.searchsorted(dates, conf_w_dt, side="right"))
+  if search_d_start < 0 or search_d_start >= n_d:
+    return None
 
-  for p in pivots:
-    sh_price = p["sh_price"]
-    start_idx = max(
-        int(np.searchsorted(dates, p["conf_date"], side="right")),
-        VOL_LOOKBACK,
-    )
-
-    for bo_idx in range(start_idx, len(df_d) - PAUSE_DAYS_MAX - 2):
-      if np.isnan(avg_tos[bo_idx]) or avg_tos[bo_idx] < MIN_TURNOVER:
-        continue
-
-      prev_10d_max_vol = float(np.max(vols[bo_idx - VOL_LOOKBACK : bo_idx]))
-      if prev_10d_max_vol <= 0:
-        continue
-
-      # Break weekly 3L+3R swing high with >10D max volume
-      if not (highs[bo_idx] > sh_price and vols[bo_idx] > prev_10d_max_vol):
-        continue
-
-      bo_high = float(highs[bo_idx])
-
-      # 1-2 days after BO: bo_high must NOT be broken
-      if any(highs[bo_idx + k] > bo_high for k in range(1, PAUSE_DAYS_MAX + 1)):
-        continue
-
-      pause_end_idx = bo_idx + PAUSE_DAYS_MAX
-      fill_idx = None
-      for f_i in range(
-          pause_end_idx + 1,
-          min(len(df_d), pause_end_idx + 1 + MAX_FILL_WAIT_DAYS),
-      ):
-        if highs[f_i] >= bo_high:
-          fill_idx = f_i
-          break
-
-      if fill_idx is None:
-        continue
-
-      key = (round(sh_price, 2), bo_idx, fill_idx)
-      if key in seen:
-        continue
-      seen.add(key)
-
-      exit_bound = min(len(df_d) - 1, fill_idx + MAX_HOLD_DAYS)
-      fwd_highs = highs[fill_idx + 1 : exit_bound + 1]
-      if len(fwd_highs) == 0:
-        continue
-
-      setups.append({
-          "entry_price": bo_high,
-          "fwd_highs": fwd_highs,
-      })
+  choch_d_idx = None
+  for d_i in range(search_d_start, n_d):
+    if highs[d_i] >= wk_sh_price:
+      choch_d_idx = d_i
       break
 
-  return setups
+  if choch_d_idx is None:
+    return None
+
+  post_sh_d_start = int(np.searchsorted(dates, wk_sh_dt, side="right"))
+  if post_sh_d_start < n_d - 1:
+    post_sh_low = float(np.min(lows[post_sh_d_start:-1]))
+    if float(np.min(lows[post_sh_d_start:])) < post_sh_low or closes[-1] < post_sh_low:
+      return None
+
+  if h_idx + 1 < n_w:
+    prior_wk_lows = w_lows[h_idx + 1 : n_w]
+    if len(prior_wk_lows) >= 2:
+      earlier_min_low = float(np.min(prior_wk_lows[:-1]))
+      if float(np.min(prior_wk_lows)) < earlier_min_low:
+        return None
+
+  cmp_price = round(float(closes[-1]), 2)
+  if cmp_price > wk_sh_price * (1.0 + MAX_ABOVE_SH_PCT):
+    return None
+  if cmp_price < wk_sh_price * (1.0 - MAX_BELOW_SH_PCT):
+    return None
+
+  vol_10d_bo_idx = None
+  search_vol_start = max(choch_d_idx, VOL_LOOKBACK)
+  for b in range(n_d - 1, search_vol_start - 1, -1):
+    max_10d_vol = float(np.max(vols[b - VOL_LOOKBACK : b]))
+    if vols[b] > max_10d_vol and vols[b] > 0:
+      vol_10d_bo_idx = b
+      break
+
+  if vol_10d_bo_idx is None:
+    return None
+
+  days_since_vol_bo = (n_d - 1) - vol_10d_bo_idx
+  if days_since_vol_bo > RECENT_VOL_BO_DAYS:
+    return None
+
+  choch_age_td = (n_d - 1) - choch_d_idx
+  max_10d_prev = float(np.max(vols[vol_10d_bo_idx - VOL_LOOKBACK : vol_10d_bo_idx]))
+  vol_multiple = round(float(vols[vol_10d_bo_idx]) / max(1.0, max_10d_prev), 2)
+  bo_candle_high = round(float(highs[vol_10d_bo_idx]), 2)
+  avg_to_cr = round(avg_to / 10_000_000.0, 2)
+
+  status = (
+      "TODAY_10D_VOL_BO"
+      if days_since_vol_bo == 0
+      else f"CHOCH_{choch_age_td}TD_VOL_{days_since_vol_bo}TDA"
+  )
+
+  return {
+      "symbol": sym_clean,
+      "sort_key": (dates[vol_10d_bo_idx], vol_multiple),
+      "row_prefix": [
+          sym_clean,
+          status,
+          cmp_price,
+          round(wk_sh_price, 2),
+          wk_sh_dt.strftime("%Y-%m-%d"),
+          dates[choch_d_idx].strftime("%Y-%m-%d"),
+          dates[vol_10d_bo_idx].strftime("%Y-%m-%d"),
+          vol_multiple,
+          bo_candle_high,
+          avg_to_cr,
+      ],
+      "tv_cell": make_tv_hyperlink(sym_clean),
+  }
 
 
-def main():
-  stocks = load_watchlist_from_ctd_sniper()
-  total = len(stocks)
-  print(f"Loaded {total} equity stocks from {SHEET_NAME} -> {WATCHLIST_TAB}", flush=True)
-  if total == 0:
-    return
+def scan_symbol_merged(symbol: str):
+  try:
+    sym_clean = clean_symbol(symbol)
+    ticker = f"{sym_clean}.NS"
 
-  all_setups = []
-  t0 = time.time()
+    df_d_raw = yf.download(
+        ticker,
+        period="6mo",
+        interval="1d",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+        timeout=15,
+    )
+    df_w_raw = yf.download(
+        ticker,
+        period="3y",
+        interval="1wk",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+        timeout=15,
+    )
 
-  for i, sym_clean in enumerate(stocks, start=1):
+    df_d = normalize_ohlcv(df_d_raw, require_volume=True)
+    df_w = normalize_ohlcv(df_w_raw, require_volume=False)
+
+    if df_d.empty or df_w.empty or len(df_d) < LOOKBACK_20D + 2:
+      return None, None
+
+    df_d["Turnover"] = df_d["Close"] * df_d["Volume"]
+    avg_to = float(df_d["Turnover"].tail(LOOKBACK_20D).mean())
+    if np.isnan(avg_to) or avg_to < MIN_TURNOVER:
+      return None, None
+
+    highs = df_d["High"].values.astype(float)
+    lows = df_d["Low"].values.astype(float)
+    closes = df_d["Close"].values.astype(float)
+    vols = df_d["Volume"].values.astype(float)
+    dates = df_d.index
+
+    row_ready = scan_ready_for_tomorrow(sym_clean, df_d, df_w, avg_to)
+    row_choch_vol = scan_weekly_3l3r_choch_10d_vol(
+        sym_clean, df_d, df_w, highs, lows, closes, vols, dates, avg_to
+    )
+    return row_ready, row_choch_vol
+  except Exception:
+    return None, None
+
+
+# -------------------------------------------------------------
+# 2. NSE BHAVCOPY 3-DAY DELIVERY % FETCHER FOR MATCHED STOCKS
+# -------------------------------------------------------------
+def fetch_3d_delivery_map(
+    target_symbols: set[str], sessions_needed: int = 3
+) -> dict[str, str]:
+  if not target_symbols:
+    return {}
+
+  session = requests.Session()
+  session.headers.update(NSE_HEADERS)
+
+  now_ist = datetime.now(IST)
+  collected_sessions = []
+  seen_trade_dates = set()
+
+  for day_offset in range(0, 14):
+    dt = now_ist - timedelta(days=day_offset)
+    if dt.weekday() >= 5:
+      continue
+
+    ddmmyyyy = dt.strftime("%d%m%Y")
+    url = (
+        "https://nsearchives.nseindia.com/products/content/"
+        f"sec_bhavdata_full_{ddmmyyyy}.csv"
+    )
+
     try:
-      all_setups.extend(extract_entries_for_symbol(sym_clean))
+      resp = session.get(url, timeout=12)
+      if resp.status_code != 200 or not resp.text:
+        continue
+
+      df_bc = pd.read_csv(io.StringIO(resp.text), dtype=str)
+      df_bc.columns = [c.strip() for c in df_bc.columns]
+      if not {"SYMBOL", "SERIES", "DELIV_PER"}.issubset(df_bc.columns):
+        continue
+
+      df_bc["SYMBOL"] = df_bc["SYMBOL"].fillna("").str.strip().str.upper()
+      df_bc["SERIES"] = df_bc["SERIES"].fillna("").str.strip().str.upper()
+      df_bc["DELIV_PER"] = df_bc["DELIV_PER"].fillna("").str.strip()
+
+      trade_date_val = ""
+      if "DATE1" in df_bc.columns:
+        non_empty_dates = df_bc["DATE1"].fillna("").str.strip()
+        non_empty_dates = non_empty_dates[non_empty_dates != ""]
+        if not non_empty_dates.empty:
+          trade_date_val = non_empty_dates.iloc[0]
+
+      dedup_key = trade_date_val if trade_date_val else ddmmyyyy
+      if dedup_key in seen_trade_dates:
+        continue
+      seen_trade_dates.add(dedup_key)
+
+      sub = df_bc[
+          (df_bc["SERIES"] == "EQ") & (df_bc["SYMBOL"].isin(target_symbols))
+      ]
+      if sub.empty:
+        continue
+
+      day_map = {}
+      for _, r in sub.iterrows():
+        sym = r["SYMBOL"]
+        val_str = r["DELIV_PER"]
+        try:
+          num_val = float(val_str)
+          day_map[sym] = f"{num_val:.1f}%"
+        except ValueError:
+          day_map[sym] = "NA"
+
+      collected_sessions.append((dedup_key, day_map))
+      if len(collected_sessions) >= sessions_needed:
+        break
+
     except Exception:
-      pass
+      continue
+    finally:
+      time.sleep(0.25)
 
-    if i % PROGRESS_EVERY == 0 or i == total:
-      elapsed = round(time.time() - t0, 1)
-      print(
-          f"Backtest Progress: {i}/{total} | Entries: {len(all_setups)}"
-          f" | Elapsed: {elapsed}s",
-          flush=True,
+  if not collected_sessions:
+    return {sym: "NA" for sym in target_symbols}
+
+  collected_sessions.reverse()
+
+  result = {}
+  for sym in target_symbols:
+    vals = [d_map.get(sym, "NA") for (_, d_map) in collected_sessions]
+    result[sym] = " | ".join(vals)
+
+  return result
+
+
+# -------------------------------------------------------------
+# 3. RUN MERGED SCANNER, ATTACH 3D DELIVERY % & UPDATE SHEETS
+# -------------------------------------------------------------
+ready_items = []
+choch_vol_items = []
+t0 = time.time()
+total_stocks = len(STOCKS)
+
+for i, sym in enumerate(STOCKS, start=1):
+  r1, r2 = scan_symbol_merged(sym)
+  if r1 is not None:
+    ready_items.append(r1)
+  if r2 is not None:
+    choch_vol_items.append(r2)
+
+  if i % PROGRESS_EVERY == 0 or i == total_stocks:
+    elapsed = round(time.time() - t0, 1)
+    print(
+        f"Progress: {i}/{total_stocks} | Ready: {len(ready_items)}"
+        f" | CHoCH+10DVol: {len(choch_vol_items)} | Elapsed: {elapsed}s",
+        flush=True,
+    )
+
+matched_symbols = {item["symbol"] for item in ready_items} | {
+    item["symbol"] for item in choch_vol_items
+}
+print(
+    f"Fetching {DELIV_SESSIONS_COUNT}D NSE Bhavcopy delivery % for"
+    f" {len(matched_symbols)} matched stocks...",
+    flush=True,
+)
+deliv_3d_map = fetch_3d_delivery_map(
+    matched_symbols, sessions_needed=DELIV_SESSIONS_COUNT
+)
+
+if ready_items:
+  ready_items.sort(key=lambda x: x["sort_key"])
+if choch_vol_items:
+  choch_vol_items.sort(key=lambda x: x["sort_key"], reverse=True)
+
+ready_rows = [
+    item["row_prefix"]
+    + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
+    for item in ready_items
+]
+choch_vol_rows = [
+    item["row_prefix"]
+    + [deliv_3d_map.get(item["symbol"], "NA"), item["tv_cell"]]
+    for item in choch_vol_items
+]
+
+cols_ready = [
+    "Symbol",
+    "Status",
+    "CMP",
+    "Entry_Price",
+    "SL_Price",
+    "Target_4Pct",
+    "Risk_%",
+    "Swing_High_Date",
+    "Pullback_Conf_Date",
+    "Avg_Turnover_Cr",
+    "Deliv_%_3D",
+    "TradingView",
+]
+
+cols_choch = [
+    "Symbol",
+    "Status",
+    "CMP",
+    "Wk_3L3R_CHoCH_SH",
+    "Wk_SH_Date",
+    "CHoCH_Cross_Date",
+    "10D_MaxVol_Date",
+    "Vol_vs_10DMax_X",
+    "Vol_BO_Candle_High",
+    "Avg_Turnover_Cr",
+    "Deliv_%_3D",
+    "TradingView",
+]
+
+
+def write_tab(ws, title_banner: str, headers: list, rows: list):
+  ws.clear()
+  payload = [[title_banner], headers] + rows
+  ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
+
+
+try:
+  titles = [x.title for x in sh.worksheets()]
+  run_ts = datetime.now(IST).strftime("%d-%b-%Y %I:%M %p IST")
+
+  ws_ready = (
+      sh.worksheet(READY_TAB)
+      if READY_TAB in titles
+      else sh.add_worksheet(
+          READY_TAB, max(1000, len(ready_rows) + 20), len(cols_ready)
       )
+  )
+  write_tab(
+      ws_ready,
+      f"READY FOR TOMORROW | WEEKLY LL/LH -> SH ENTRY & SL | {run_ts}",
+      cols_ready,
+      ready_rows,
+  )
+  print("Updated tab:", READY_TAB, "| rows:", len(ready_rows), flush=True)
 
-    if SLEEP_BETWEEN_STOCKS > 0:
-      time.sleep(SLEEP_BETWEEN_STOCKS)
+  ws_choch = (
+      sh.worksheet(CHOCH_VOL_TAB)
+      if CHOCH_VOL_TAB in titles
+      else sh.add_worksheet(
+          CHOCH_VOL_TAB, max(1000, len(choch_vol_rows) + 20), len(cols_choch)
+      )
+  )
+  write_tab(
+      ws_choch,
+      f"WEEKLY 3L+3R DOWNTREND CHoCH + >10D MAX VOLUME | {run_ts}",
+      cols_choch,
+      choch_vol_rows,
+  )
+  print("Updated tab:", CHOCH_VOL_TAB, "| rows:", len(choch_vol_rows), flush=True)
 
-  if not all_setups:
-    print("\nNo valid backtest entries found.")
-    return
-
-  total_entries = len(all_setups)
-  print(f"\nTotal Valid Entries: {total_entries} | Hold Window: {MAX_HOLD_DAYS} TD\n", flush=True)
-
-  rows = []
-  for tgt_pct in TARGET_PCT_LADDER:
-    hits = 0
-    days_list = []
-
-    for s in all_setups:
-      target_price = s["entry_price"] * (1.0 + tgt_pct / 100.0)
-      for d_off, h_val in enumerate(s["fwd_highs"], start=1):
-        if h_val >= target_price:
-          hits += 1
-          days_list.append(d_off)
-          break
-
-    win_rate = (hits / total_entries) * 100.0
-    avg_days = round(float(np.mean(days_list)), 1) if days_list else 0.0
-    rows.append({
-        "Profit_Target_%": f"{tgt_pct:.1f}%",
-        "Trades": total_entries,
-        "Hits": hits,
-        "Win_Rate_%": f"{win_rate:.1f}%",
-        "Avg_Days_To_Hit": avg_days,
-    })
-
-  print(pd.DataFrame(rows).to_string(index=False), flush=True)
-
-
-if __name__ == "__main__":
-  main()
-    
+except Exception as e:
+  print("Sheet update error:", e, flush=True)
+        
