@@ -11,6 +11,7 @@ import yfinance as yf
 # ---------------- SETTINGS ----------------
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
+OUTPUT_TAB = "Backtest_Retest_PnL"
 
 PERIOD = "3y"
 LOOKBACK_20D = 20
@@ -18,10 +19,13 @@ MIN_TURNOVER = 40_000_000        # ₹4 Cr minimum 20D avg turnover
 PIVOT_LR_WEEKLY = 3              # 3L + 3R weekly swing high
 PREV_VOL_WEEKS = 5               # Swing week vol > previous 5 weeks
 POST_VOL_MIN_WEEKS = 3           # Swing week vol > post min 3 weeks
-VOL_LOOKBACK_10D = 10            # Daily vol > previous 10 trading days max vol
-PRE_CROSS_VOL_WINDOW = 10        # Cross se pehle kitne days mein >10D vol spike check karna hai
-MAX_HOLD_DAYS = 15               # Forward trading days after entry
-MAX_RISK_PCT = 0.12              # Max 12% risk cap from entry to SL
+VOL_LOOKBACK_10D = 10            # Breakout vol > previous 10 trading days max vol
+MAX_RETEST_WAIT_DAYS = 20        # Breakout ke kitne din ke andar retest hona chahiye
+RETEST_ZONE_PCT = 0.015          # SH se +1.5% tak touch = retest
+LOW_VOL_RATIO = 0.65             # Retest din ka vol < 65% of breakout din ka vol
+MAX_RISK_PCT = 0.08              # Tight max 8% risk cap for better Profit Factor
+MAX_HOLD_DAYS = 15               # Forward hold window after entry
+
 CAPITAL_PER_TRADE = 100_000.0
 RISK_BUDGET_PCT = 0.01
 SLIPPAGE_PCT = 0.001
@@ -57,13 +61,6 @@ def is_equity_stock(symbol: str) -> bool:
   return not any(kw in c for kw in NON_STOCK_KEYWORDS)
 
 
-def load_watchlist() -> list[str]:
-  gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
-  sh = gc.open(SHEET_NAME)
-  raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
-  return list(dict.fromkeys([clean_symbol(s) for s in raw if is_equity_stock(s)]))
-
-
 def normalize_ohlcv(df: pd.DataFrame, require_volume: bool = True) -> pd.DataFrame:
   if df is None or df.empty:
     return pd.DataFrame()
@@ -78,7 +75,6 @@ def normalize_ohlcv(df: pd.DataFrame, require_volume: bool = True) -> pd.DataFra
 
 def find_weekly_3l3r_vol_pivots(df_w: pd.DataFrame) -> list[dict]:
   highs = df_w["High"].values.astype(float)
-  lows = df_w["Low"].values.astype(float)
   vols = df_w["Volume"].values.astype(float)
   dates = df_w.index
 
@@ -88,39 +84,23 @@ def find_weekly_3l3r_vol_pivots(df_w: pd.DataFrame) -> list[dict]:
   pivots = []
 
   for i in range(start_i, end_i):
-    # 1) Weekly 3L + 3R swing high
     if not (
         highs[i] > float(np.max(highs[i - lr : i]))
         and highs[i] >= float(np.max(highs[i + 1 : i + lr + 1]))
     ):
       continue
-
-    # 2) Swing week vol > previous 5 weeks
     if vols[i] <= 0 or vols[i] <= float(np.max(vols[i - PREV_VOL_WEEKS : i])):
       continue
-
-    # 3) Swing week vol > post min 3 weeks (and any extra available weeks up to confirmation)
     post_end = min(len(df_w), i + max(POST_VOL_MIN_WEEKS, lr) + 1)
     if vols[i] <= float(np.max(vols[i + 1 : post_end])):
       continue
 
     pivots.append({
         "sh_price": float(highs[i]),
-        "sh_low": float(lows[i]),
         "conf_date": dates[i + max(lr, POST_VOL_MIN_WEEKS)],
     })
 
   return pivots
-
-
-def has_pre_cross_10d_vol_spike(vols: np.ndarray, cross_idx: int) -> bool:
-  """Cross se pehle ki window mein koi candle jiska volume > uske previous 10 days max volume."""
-  start_k = max(VOL_LOOKBACK_10D, cross_idx - PRE_CROSS_VOL_WINDOW)
-  for k in range(start_k, cross_idx):
-    prev_10d_max = float(np.max(vols[k - VOL_LOOKBACK_10D : k]))
-    if prev_10d_max > 0 and vols[k] > prev_10d_max:
-      return True
-  return False
 
 
 def backtest_symbol(df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dict]:
@@ -134,39 +114,60 @@ def backtest_symbol(df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dict]:
   d_vols = df_d["Volume"].values.astype(float)
   d_avg_to = df_d["AvgTO_20D"].values.astype(float)
   d_dates = df_d.index
+  n_d = len(df_d)
 
   trades = []
   for p in pivots:
     sh_price = p["sh_price"]
-    start_idx = int(np.searchsorted(d_dates, p["conf_date"], side="right"))
-    if start_idx >= len(df_d) - 2:
+    start_idx = max(
+        int(np.searchsorted(d_dates, p["conf_date"], side="right")),
+        VOL_LOOKBACK_10D,
+    )
+    if start_idx >= n_d - 5:
       continue
 
-    entry_idx = None
-    for d_i in range(start_idx, len(df_d) - 1):
-      if d_highs[d_i] >= sh_price:
+    # 1) Daily breakout with volume > previous 10 days max volume
+    bo_idx = None
+    for d_i in range(start_idx, n_d - 3):
+      if d_highs[d_i] > sh_price:
         if np.isnan(d_avg_to[d_i]) or d_avg_to[d_i] < MIN_TURNOVER:
           break
-        # Pehle check karo ki cross se pehle >10D max volume candle aayi thi ya nahi
-        if has_pre_cross_10d_vol_spike(d_vols, d_i):
-          entry_idx = d_i
+        prev_10d_max = float(np.max(d_vols[d_i - VOL_LOOKBACK_10D : d_i]))
+        if prev_10d_max > 0 and d_vols[d_i] > prev_10d_max:
+          bo_idx = d_i
         break
 
-    if entry_idx is None:
+    if bo_idx is None:
       continue
 
-    sl_price = round(p["sh_low"] * 0.995, 2)
-    risk_pct = (sh_price - sl_price) / sh_price
+    bo_vol = float(d_vols[bo_idx])
+    retest_zone_top = sh_price * (1.0 + RETEST_ZONE_PCT)
+
+    # 2) Pullback / Retest to SH zone with low volume
+    retest_idx = None
+    retest_end = min(n_d - 2, bo_idx + MAX_RETEST_WAIT_DAYS)
+    for r_i in range(bo_idx + 1, retest_end + 1):
+      if d_lows[r_i] <= retest_zone_top and d_vols[r_i] < (bo_vol * LOW_VOL_RATIO):
+        retest_idx = r_i
+        break
+
+    if retest_idx is None:
+      continue
+
+    entry_price = sh_price
+    sl_ref = float(np.min(d_lows[bo_idx : retest_idx + 1]))
+    sl_price = round(min(sl_ref, sh_price * 0.96) * 0.995, 2)
+    risk_pct = (entry_price - sl_price) / entry_price
     if risk_pct <= 0 or risk_pct > MAX_RISK_PCT:
       continue
 
-    exit_bound = min(len(df_d) - 1, entry_idx + MAX_HOLD_DAYS)
-    fwd_highs = d_highs[entry_idx + 1 : exit_bound + 1]
-    fwd_lows = d_lows[entry_idx + 1 : exit_bound + 1]
-    fwd_closes = d_closes[entry_idx + 1 : exit_bound + 1]
+    exit_bound = min(n_d - 1, retest_idx + MAX_HOLD_DAYS)
+    fwd_highs = d_highs[retest_idx + 1 : exit_bound + 1]
+    fwd_lows = d_lows[retest_idx + 1 : exit_bound + 1]
+    fwd_closes = d_closes[retest_idx + 1 : exit_bound + 1]
     if len(fwd_highs) > 0:
       trades.append({
-          "entry": sh_price,
+          "entry": entry_price,
           "sl": sl_price,
           "fwd_highs": fwd_highs,
           "fwd_lows": fwd_lows,
@@ -215,15 +216,12 @@ def compute_pnl_rows(trades: list[dict], mode: str = "risk_sized") -> pd.DataFra
       if hit_before_sl:
         before_sl_hits += 1
 
-      if mode == "risk_sized":
-        qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / max(entry - sl, 1e-4)
-      else:
-        qty = CAPITAL_PER_TRADE / entry
-
-      gross_pnl = (exit_px - entry) * qty
-      cost = (entry + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
-      net_pnl = gross_pnl - cost
-
+      qty = (
+          (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / max(entry - sl, 1e-4)
+          if mode == "risk_sized"
+          else CAPITAL_PER_TRADE / entry
+      )
+      net_pnl = ((exit_px - entry) * qty) - ((entry + exit_px) * qty * (SLIPPAGE_PCT / 2.0))
       pnls.append(net_pnl)
       (wins if net_pnl > 0 else losses).append(net_pnl)
 
@@ -286,19 +284,18 @@ def main():
     time.sleep(SLEEP_BETWEEN_STOCKS)
 
   if not all_trades:
-    print("No trades matched.")
+    print("No retest trades matched.")
     return
 
   df_res = compute_pnl_rows(all_trades, mode="risk_sized")
   print("\n" + df_res.to_string(index=False), flush=True)
 
-  tab_name = "Backtest_PnL"
   titles = [w.title for w in sh.worksheets()]
-  ws_bt = sh.worksheet(tab_name) if tab_name in titles else sh.add_worksheet(tab_name, 100, 15)
+  ws_bt = sh.worksheet(OUTPUT_TAB) if OUTPUT_TAB in titles else sh.add_worksheet(OUTPUT_TAB, 100, 15)
   ws_bt.clear()
   payload = [df_res.columns.tolist()] + df_res.astype(str).values.tolist()
   ws_bt.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
-  print(f"Updated tab: {tab_name}", flush=True)
+  print(f"Updated tab: {OUTPUT_TAB}", flush=True)
 
 
 if __name__ == "__main__":
