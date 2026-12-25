@@ -136,7 +136,6 @@ def fetch_nse_delivery_3d_series(days_needed: int = DELIVERY_LOOKBACK_DAYS) -> d
     print("Warning: Last 3 trading days bhavcopy nahi mili; Deliv_3D = N/A.", flush=True)
     return {}
 
-  # Oldest -> Latest order mein dikhane ke liye reverse
   collected_days.reverse()
   used_dates = ", ".join(str(d) for d, _ in collected_days)
   print(f"Loaded NSE Delivery % for {len(collected_days)} trading days: {used_dates}", flush=True)
@@ -144,10 +143,7 @@ def fetch_nse_delivery_3d_series(days_needed: int = DELIVERY_LOOKBACK_DAYS) -> d
   all_syms = {sym for _, m in collected_days for sym in m}
   series_map: dict[str, str] = {}
   for sym in all_syms:
-    parts = [
-        f"{m[sym]:.1f}" if sym in m else "-"
-        for _, m in collected_days
-    ]
+    parts = [f"{m[sym]:.1f}" if sym in m else "-" for _, m in collected_days]
     if any(p != "-" for p in parts):
       series_map[sym] = " / ".join(parts)
   return series_map
@@ -217,9 +213,9 @@ def find_latest_weekly_sh(df_w: pd.DataFrame) -> dict | None:
 
 def date_sort_key(row: list) -> tuple[int, float]:
   """Recent YYYY-MM-DD sabse upar; same date par Dist_% ke sabse kareeb stock pehle."""
-  digits = "".join(ch for ch in str(row[6]) if ch.isdigit())
+  digits = "".join(ch for ch in str(row[5]) if ch.isdigit())
   date_num = int(digits) if digits else 0
-  return (-date_num, abs(float(row[5])))
+  return (-date_num, abs(float(row[4])))
 
 
 def write_tab(sh, tab_name: str, headers: list[str], rows: list[list]):
@@ -291,8 +287,8 @@ def main():
       # ---- TAB 1: Weekly LL-LH Downtrend + High-Vol SH ----
       if piv["is_ll_lh"]:
         tab1_rows.append([
-            chart, sym, ltp, sh_px, sl_px, dist_pct,
-            piv["sh_date"], to_cr, deliv_3d,
+            sym, ltp, sh_px, sl_px, dist_pct,
+            piv["sh_date"], to_cr, deliv_3d, chart,
         ])
 
       # ---- TAB 2: >10D Max Vol Surge + Price Near SH ----
@@ -308,8 +304,8 @@ def main():
           NEAR_SH_LOWER_PCT * 100.0 <= dist_pct <= NEAR_SH_UPPER_PCT * 100.0
       ):
         tab2_rows.append([
-            chart, sym, ltp, sh_px, sl_px, dist_pct,
-            surge_date, to_cr, deliv_3d,
+            sym, ltp, sh_px, sl_px, dist_pct,
+            surge_date, to_cr, deliv_3d, chart,
         ])
 
       # ---- TAB 3: Crossed SH w/ >10D Max Vol + Dry-Vol Pullback ----
@@ -337,8 +333,8 @@ def main():
           if not broke_sl and in_retest_zone and is_dry_vol:
             vol_ratio_pct = round((curr_vol / bo_vol) * 100.0, 1)
             tab3_rows.append([
-                chart, sym, ltp, sh_px, sl_px, dist_pct,
-                dates[bo_idx].strftime("%Y-%m-%d"), vol_ratio_pct, to_cr, deliv_3d,
+                sym, ltp, sh_px, sl_px, dist_pct,
+                dates[bo_idx].strftime("%Y-%m-%d"), vol_ratio_pct, to_cr, deliv_3d, chart,
             ])
 
     except Exception:
@@ -358,17 +354,17 @@ def main():
 
   write_tab(
       sh, TAB_1,
-      ["Chart", "Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "SH_Date", "AvgTO_Cr", "Deliv_3D"],
+      ["Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "SH_Date", "AvgTO_Cr", "Deliv_3D", "Chart"],
       tab1_rows,
   )
   write_tab(
       sh, TAB_2,
-      ["Chart", "Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "VolSurge_Date", "AvgTO_Cr", "Deliv_3D"],
+      ["Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "VolSurge_Date", "AvgTO_Cr", "Deliv_3D", "Chart"],
       tab2_rows,
   )
   write_tab(
       sh, TAB_3,
-      ["Chart", "Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "Breakout_Date", "VolRatio_%", "AvgTO_Cr", "Deliv_3D"],
+      ["Symbol", "LTP", "SH_Price", "SL_2%", "Dist_%", "Breakout_Date", "VolRatio_%", "AvgTO_Cr", "Deliv_3D", "Chart"],
       tab3_rows,
   )
 
