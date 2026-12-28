@@ -11,15 +11,17 @@ import yfinance as yf
 # ---------------- SETTINGS ----------------
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Backtest_CHoCH_PP"
+OUTPUT_TAB = "Backtest_52W_RS_PP"
 
 PERIOD = "3y"
 LOOKBACK_20D = 20
 MIN_TURNOVER = 40_000_000          # ₹4 Cr minimum 20D avg turnover
 
-PIVOT_LR_WEEKLY = 3                # 3L + 3R weekly swing high
+WINDOW_52W = 252
+MAX_BELOW_52W_PCT = 0.15          # 52-week high se 15% ke andar
+RS_MIN = 60.0                      # Universe percentile rank >= 60
+
 DOWN_DAYS_LOOKBACK = 10            # Pocket Pivot: last 10 down-days max vol
-MAX_PP_WAIT_DAYS = 20              # CHoCH ke baad Pocket Pivot window
 MAX_ENTRY_WAIT_DAYS = 5            # PP ke baad PP_High trigger window
 SL_PCT = 0.02                      # Fixed 2% SL below entry
 MAX_HOLD_DAYS = 15
@@ -70,30 +72,22 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
   return df
 
 
-def find_weekly_swings(df_w: pd.DataFrame, lr: int = PIVOT_LR_WEEKLY) -> tuple[list[dict], list[dict]]:
-  highs = df_w["High"].to_numpy(dtype=float)
-  lows = df_w["Low"].to_numpy(dtype=float)
-  dates = df_w.index
-  n = len(df_w)
-
-  sh_list, sl_list = [], []
-  for i in range(lr, n - lr):
-    if highs[i] > float(np.max(highs[i - lr : i])) and highs[i] >= float(np.max(highs[i + 1 : i + lr + 1])):
-      sh_list.append({"idx": i, "price": float(highs[i]), "date": dates[i]})
-    if lows[i] < float(np.min(lows[i - lr : i])) and lows[i] <= float(np.min(lows[i + 1 : i + lr + 1])):
-      sl_list.append({"idx": i, "price": float(lows[i]), "date": dates[i]})
-  return sh_list, sl_list
+def compute_rs_series(closes: pd.Series) -> pd.Series:
+  # Weighted return score (3M 40%, 6M/9M/12M 20% each) for relative ranking
+  r3 = closes / closes.shift(63) - 1.0
+  r6 = closes / closes.shift(126) - 1.0
+  r9 = closes / closes.shift(189) - 1.0
+  r12 = closes / closes.shift(252) - 1.0
+  return 0.40 * r3 + 0.20 * r6 + 0.20 * r9 + 0.20 * r12
 
 
 def is_pocket_pivot(closes: np.ndarray, vols: np.ndarray, idx: int, lookback: int = DOWN_DAYS_LOOKBACK) -> bool:
-  if idx <= 0:
-    return False
-  if closes[idx] <= closes[idx - 1]:
+  if idx <= 0 or closes[idx] <= closes[idx - 1]:
     return False
 
   down_vols: list[float] = []
   for j in range(idx - 1, -1, -1):
-    if closes[j] < closes[j - 1] if j > 0 else False:
+    if j > 0 and closes[j] < closes[j - 1]:
       down_vols.append(float(vols[j]))
       if len(down_vols) >= lookback:
         break
@@ -103,90 +97,75 @@ def is_pocket_pivot(closes: np.ndarray, vols: np.ndarray, idx: int, lookback: in
   return float(vols[idx]) > max(down_vols)
 
 
-def extract_trades(df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dict]:
-  sh_list, sl_list = find_weekly_swings(df_w, PIVOT_LR_WEEKLY)
-  if len(sh_list) < 2:
-    return []
-
+def extract_candidates(df_d: pd.DataFrame, sym: str) -> list[dict]:
   closes = df_d["Close"].to_numpy(dtype=float)
   highs = df_d["High"].to_numpy(dtype=float)
   lows = df_d["Low"].to_numpy(dtype=float)
   vols = df_d["Volume"].to_numpy(dtype=float)
   avg_to = df_d["AvgTO_20D"].to_numpy(dtype=float)
+  rs_raw = df_d["RS_Raw"].to_numpy(dtype=float)
+  high_52w = df_d["High_52W"].to_numpy(dtype=float)
   dates = df_d.index
   n_d = len(df_d)
 
-  trades: list[dict] = []
-  used_sh_dates: set[str] = set()
+  candidates: list[dict] = []
+  cooldown_until = -1
 
-  for pos in range(1, len(sh_list)):
-    sh = sh_list[pos]
-    prev_sh = sh_list[pos - 1]
-    sh_key = sh["date"].strftime("%Y-%m-%d")
-    if sh_key in used_sh_dates:
+  for i in range(WINDOW_52W, n_d - 2):
+    if i <= cooldown_until:
+      continue
+    if np.isnan(avg_to[i]) or avg_to[i] < MIN_TURNOVER:
+      continue
+    if np.isnan(high_52w[i]) or high_52w[i] <= 0 or np.isnan(rs_raw[i]):
       continue
 
-    # Downtrend context: LH + prior LL
-    if not (sh["price"] < prev_sh["price"]):
-      continue
-    prior_lows = [sl for sl in sl_list if sl["idx"] < sh["idx"]]
-    if len(prior_lows) < 2 or not (prior_lows[-1]["price"] < prior_lows[-2]["price"]):
+    # 1) Within 15% of 52-week high
+    if closes[i] < high_52w[i] * (1.0 - MAX_BELOW_52W_PCT):
       continue
 
-    conf_idx = min(len(df_w) - 1, sh["idx"] + PIVOT_LR_WEEKLY)
-    conf_date = df_w.index[conf_idx]
-    start_i = int(np.searchsorted(dates, conf_date, side="right"))
-    if start_i >= n_d - 3:
+    # 2) Pocket Pivot signal
+    if not is_pocket_pivot(closes, vols, i, DOWN_DAYS_LOOKBACK):
       continue
 
-    # 1) CHoCH: 3L+3R Swing High ke upar daily close
-    choch_i = None
-    for i in range(start_i, n_d - 2):
-      if closes[i] > sh["price"]:
-        choch_i = i
-        break
-    if choch_i is None:
-      continue
-
-    # 2) CHoCH ke baad Pocket Pivot
-    pp_i = None
-    pp_end = min(n_d - 2, choch_i + MAX_PP_WAIT_DAYS)
-    for i in range(choch_i + 1, pp_end + 1):
-      if np.isnan(avg_to[i]) or avg_to[i] < MIN_TURNOVER:
-        continue
-      if is_pocket_pivot(closes, vols, i, DOWN_DAYS_LOOKBACK):
-        pp_i = i
-        break
-    if pp_i is None:
-      continue
-
-    # 3) Entry Pocket Pivot ke High par
-    pp_high = float(highs[pp_i])
+    # 3) Entry at Pocket Pivot High
+    pp_high = float(highs[i])
     entry_i = None
-    trig_end = min(n_d - 2, pp_i + MAX_ENTRY_WAIT_DAYS)
-    for i in range(pp_i + 1, trig_end + 1):
-      if highs[i] >= pp_high:
-        entry_i = i
+    trig_end = min(n_d - 2, i + MAX_ENTRY_WAIT_DAYS)
+    for j in range(i + 1, trig_end + 1):
+      if highs[j] >= pp_high:
+        entry_i = j
         break
     if entry_i is None:
       continue
 
-    used_sh_dates.add(sh_key)
-    entry_px = pp_high
-    sl_px = round(entry_px * (1.0 - SL_PCT), 2)
     end_i = min(n_d - 1, entry_i + MAX_HOLD_DAYS)
     if end_i <= entry_i:
       continue
 
-    trades.append({
-        "entry": entry_px,
-        "sl": sl_px,
+    candidates.append({
+        "sym": sym,
+        "date": dates[i],
+        "rs_raw": float(rs_raw[i]),
+        "entry": pp_high,
+        "sl": round(pp_high * (1.0 - SL_PCT), 2),
         "fwd_highs": highs[entry_i + 1 : end_i + 1],
         "fwd_lows": lows[entry_i + 1 : end_i + 1],
         "fwd_closes": closes[entry_i + 1 : end_i + 1],
     })
+    cooldown_until = end_i
 
-  return trades
+  return candidates
+
+
+def apply_universe_rs_filter(candidates: list[dict], rs_min: float = RS_MIN) -> list[dict]:
+  if not candidates:
+    return []
+  df_c = pd.DataFrame(candidates)
+  df_c["date_key"] = pd.to_datetime(df_c["date"]).dt.strftime("%Y-%m-%d")
+  # Cross-sectional RS percentile rank on each signal date
+  df_c["rs_rank"] = df_c.groupby("date_key")["rs_raw"].rank(pct=True) * 100.0
+  filtered = df_c[df_c["rs_rank"] >= rs_min]
+  return filtered.drop(columns=["date_key", "rs_rank"]).to_dict("records")
 
 
 def evaluate(trades: list[dict]) -> pd.DataFrame:
@@ -249,30 +228,40 @@ def main():
   stocks = list(dict.fromkeys([clean_symbol(s) for s in raw if is_equity_stock(s)]))
   print(f"Loaded {len(stocks)} stocks", flush=True)
 
-  all_trades = []
+  all_candidates: list[dict] = []
   t0 = time.time()
+
   for i, sym in enumerate(stocks, start=1):
     try:
       df_d = normalize_ohlcv(
-          yf.download(f"{sym}.NS", period=PERIOD, interval="1d", auto_adjust=False, progress=False, threads=False, timeout=15)
+          yf.download(
+              f"{sym}.NS", period=PERIOD, interval="1d",
+              auto_adjust=False, progress=False, threads=False, timeout=15,
+          )
       )
-      df_w = normalize_ohlcv(
-          yf.download(f"{sym}.NS", period=PERIOD, interval="1wk", auto_adjust=False, progress=False, threads=False, timeout=15)
-      )
-      if not df_d.empty and not df_w.empty and len(df_d) >= LOOKBACK_20D + 5:
+      if not df_d.empty and len(df_d) >= WINDOW_52W + 10:
         df_d["AvgTO_20D"] = (df_d["Close"] * df_d["Volume"]).rolling(LOOKBACK_20D).mean()
-        all_trades.extend(extract_trades(df_d, df_w))
+        df_d["High_52W"] = df_d["High"].rolling(WINDOW_52W).max()
+        df_d["RS_Raw"] = compute_rs_series(df_d["Close"])
+        all_candidates.extend(extract_candidates(df_d, sym))
     except Exception:
       pass
+
     if i % PROGRESS_EVERY == 0 or i == len(stocks):
-      print(f"Progress: {i}/{len(stocks)} | Trades: {len(all_trades)} | {round(time.time()-t0, 1)}s", flush=True)
+      print(
+          f"Progress: {i}/{len(stocks)} | Raw PP Candidates: {len(all_candidates)}"
+          f" | {round(time.time() - t0, 1)}s",
+          flush=True,
+      )
     time.sleep(SLEEP_BETWEEN_STOCKS)
 
-  if not all_trades:
+  trades = apply_universe_rs_filter(all_candidates, RS_MIN)
+  print(f"Filtered Trades (52W <=15%, RS >= {RS_MIN}): {len(trades)}", flush=True)
+  if not trades:
     print("No trades matched.")
     return
 
-  df_res = evaluate(all_trades)
+  df_res = evaluate(trades)
   print("\n" + df_res.to_string(index=False), flush=True)
 
   titles = [w.title for w in sh.worksheets()]
