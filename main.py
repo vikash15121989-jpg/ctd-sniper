@@ -11,30 +11,24 @@ import yfinance as yf
 # ---------------- SETTINGS ----------------
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Backtest_Darvas_Realistic"
+OUTPUT_TAB = "Backtest_Weekly_PP"
 
 PERIOD = "5y"
-LOOKBACK_20D = 20
-WINDOW_52W = 252
-MIN_AVG_TO_20D = 60_000_000        # ₹6 Cr minimum 20D avg turnover
-MIN_DAILY_TURNOVER = 60_000_000    # Breakout din bhi >= ₹6 Cr turnover
+MIN_WEEKLY_AVG_TO = 300_000_000     # ~₹6 Cr/day * 5 days
+MIN_WEEKLY_TO = 300_000_000
 
-# Darvas Box Rules
-BOX_LOOKBACK = 20
-BOX_CONFIRM_DAYS = 3
-MAX_BOX_HEIGHT_PCT = 0.10          # Tight box <= 10%
-MAX_BELOW_52W_PCT = 0.15           # 52W high se 15% ke andar
-VOL_BREAKOUT_MULT = 1.5            # Breakout day vol >= 1.5x 20D avg vol
+PP_DOWN_LOOKBACK = 8               # Pichhle 8 weeks ke down-volume se compare
+EMA_W_FAST = 10
+EMA_W_SLOW = 30
 
-# Live-Execution Realism
-MAX_GAP_UP_PCT = 0.05              # Next-day open box_top se >5% upar ho to skip
+MAX_GAP_UP_PCT = 0.05              # Next week open close[t] se >5% upar ho to skip
 SLIPPAGE_PCT = 0.005               # 0.5% round-trip slippage/chase penalty
+MAX_SL_PCT = 0.08                  # Weekly noise ke hisaab se max 8% SL cap
+SL_BUFFER_PCT = 0.02               # Signal week low se 2% neeche
 
-# Risk & Trailing Exit
-MAX_SL_PCT = 0.06                  # Max 6% initial SL cap
-TRAIL_AFTER_R = 1.5                # 1.5R profit ke baad trailing start
-TRAIL_FROM_PEAK_PCT = 0.08         # Peak se 8% neeche trailing SL
-MAX_HOLD_DAYS = 45
+TRAIL_AFTER_R = 1.5
+TRAIL_FROM_PEAK_PCT = 0.12         # Weekly swing ke liye 12% trailing from peak
+MAX_HOLD_WEEKS = 12
 
 CAPITAL_PER_TRADE = 100_000.0
 RISK_BUDGET_PCT = 0.01             # ₹1,000 max risk per trade
@@ -80,89 +74,94 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
   return df
 
 
-def extract_realistic_darvas(df: pd.DataFrame, sym: str) -> tuple[list[dict], int]:
-  o = df["Open"].to_numpy(dtype=float)
-  h = df["High"].to_numpy(dtype=float)
-  l = df["Low"].to_numpy(dtype=float)
-  c = df["Close"].to_numpy(dtype=float)
-  v = df["Volume"].to_numpy(dtype=float)
-  to_d = df["TO_D"].to_numpy(dtype=float)
-  avg_to = df["AvgTO_20D"].to_numpy(dtype=float)
-  avg_vol = df["AvgVol_20D"].to_numpy(dtype=float)
-  high_52w = df["High_52W"].to_numpy(dtype=float)
-  ema50 = df["EMA_50"].to_numpy(dtype=float)
-  ema200 = df["EMA_200"].to_numpy(dtype=float)
+def to_weekly(df_d: pd.DataFrame) -> pd.DataFrame:
+  agg = {
+      "Open": "first",
+      "High": "max",
+      "Low": "min",
+      "Close": "last",
+      "Volume": "sum",
+  }
+  df_w = df_d.resample("W-FRI").agg(agg).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+  df_w = df_w[df_w["Volume"] > 0].copy()
+  return df_w
+
+
+def extract_weekly_pp_trades(df_w: pd.DataFrame, sym: str) -> tuple[list[dict], int]:
+  o = df_w["Open"].to_numpy(dtype=float)
+  h = df_w["High"].to_numpy(dtype=float)
+  l = df_w["Low"].to_numpy(dtype=float)
+  c = df_w["Close"].to_numpy(dtype=float)
+  v = df_w["Volume"].to_numpy(dtype=float)
+  to_w = df_w["TO_W"].to_numpy(dtype=float)
+  avg_to_w = df_w["AvgTO_W8"].to_numpy(dtype=float)
+  ema10 = df_w["EMA10_W"].to_numpy(dtype=float)
+  ema30 = df_w["EMA30_W"].to_numpy(dtype=float)
 
   trades: list[dict] = []
   skipped_gaps = 0
   cooldown_until = -1
-  n = len(df)
+  n = len(df_w)
 
-  for i in range(max(WINDOW_52W, BOX_LOOKBACK + BOX_CONFIRM_DAYS), n - 2):
+  for i in range(max(EMA_W_SLOW, PP_DOWN_LOOKBACK + 2), n - 2):
     if i <= cooldown_until:
       continue
-    if np.isnan(avg_to[i]) or avg_to[i] < MIN_AVG_TO_20D:
+    if np.isnan(avg_to_w[i]) or avg_to_w[i] < MIN_WEEKLY_AVG_TO:
       continue
-    if np.isnan(to_d[i]) or to_d[i] < MIN_DAILY_TURNOVER:
+    if np.isnan(to_w[i]) or to_w[i] < MIN_WEEKLY_TO:
       continue
-    if np.isnan(ema50[i]) or np.isnan(ema200[i]) or np.isnan(high_52w[i]) or avg_vol[i] <= 0:
-      continue
-
-    # 1) Strong Uptrend + near 52W high
-    if not (c[i] > ema50[i] > ema200[i]):
-      continue
-    if c[i] < high_52w[i] * (1.0 - MAX_BELOW_52W_PCT):
+    if np.isnan(ema10[i]) or np.isnan(ema30[i]):
       continue
 
-    # 2) Tight Darvas Box before breakout day i
-    box_highs = h[i - BOX_LOOKBACK : i]
-    box_lows = l[i - BOX_LOOKBACK : i]
-    box_closes = c[i - BOX_LOOKBACK : i]
-    box_top = float(np.max(box_highs))
-    box_bottom = float(np.min(box_lows))
-    if box_bottom <= 0 or (box_top - box_bottom) / box_bottom > MAX_BOX_HEIGHT_PCT:
-      continue
-    if np.any(box_closes[-BOX_CONFIRM_DAYS:] >= box_top):
+    # Trend + green weekly candle
+    if not (c[i] > o[i] and c[i] >= ema10[i] and ema10[i] >= ema30[i]):
       continue
 
-    # 3) Breakout on day i (EOD close > box_top + Volume surge)
-    if not (c[i] > box_top and v[i] >= VOL_BREAKOUT_MULT * avg_vol[i]):
+    # Down-week volume lookback (strictly prior weeks)
+    prev_o = o[i - PP_DOWN_LOOKBACK : i]
+    prev_c = c[i - PP_DOWN_LOOKBACK : i]
+    prev_v = v[i - PP_DOWN_LOOKBACK : i]
+    down_vols = prev_v[prev_c < prev_o]
+    if len(down_vols) == 0:
       continue
 
-    # 4) Next-day Open entry with gap-up filter
+    max_down_vol = float(np.max(down_vols))
+    if not (v[i] > max_down_vol):
+      continue
+
+    # Next-week Open entry (zero lookahead)
     entry_i = i + 1
-    next_open = float(o[entry_i])
-    if next_open > box_top * (1.0 + MAX_GAP_UP_PCT):
+    entry_px = float(o[entry_i])
+    if entry_px > c[i] * (1.0 + MAX_GAP_UP_PCT):
       skipped_gaps += 1
       continue
 
-    # SL: Box bottom - 1% ya max 6% cap
-    raw_sl = round(box_bottom * 0.99, 2)
-    sl_px = max(raw_sl, round(next_open * (1.0 - MAX_SL_PCT), 2))
-    risk = next_open - sl_px
+    raw_sl = round(float(l[i]) * (1.0 - SL_BUFFER_PCT), 2)
+    sl_px = max(raw_sl, round(entry_px * (1.0 - MAX_SL_PCT), 2))
+    risk = entry_px - sl_px
     if risk <= 0:
       continue
 
     qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
-    peak = next_open
+    peak = entry_px
     active_sl = sl_px
-    end_j = min(n - 1, entry_i + MAX_HOLD_DAYS)
+    end_j = min(n - 1, entry_i + MAX_HOLD_WEEKS)
     exit_px = float(c[end_j])
 
     for j in range(entry_i, end_j + 1):
       peak = max(peak, float(h[j]))
-      if peak >= next_open + TRAIL_AFTER_R * risk:
+      if peak >= entry_px + TRAIL_AFTER_R * risk:
         active_sl = max(active_sl, peak * (1.0 - TRAIL_FROM_PEAK_PCT))
       if l[j] <= active_sl:
         exit_px = active_sl
         break
       exit_px = float(c[j])
 
-    gross = (exit_px - next_open) * qty
-    fee = (next_open + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
+    gross = (exit_px - entry_px) * qty
+    fee = (entry_px + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
     trades.append({
         "sym": sym,
-        "sl_pct": round((risk / next_open) * 100.0, 2),
+        "sl_pct": round((risk / entry_px) * 100.0, 2),
         "gross": gross,
         "net": gross - fee,
     })
@@ -184,22 +183,22 @@ def main():
 
   for i, sym in enumerate(stocks, start=1):
     try:
-      df = normalize_ohlcv(
+      df_d = normalize_ohlcv(
           yf.download(
               f"{sym}.NS", period=PERIOD, interval="1d",
               auto_adjust=False, progress=False, threads=False, timeout=15,
           )
       )
-      if not df.empty and len(df) >= WINDOW_52W + 20:
-        df["TO_D"] = df["Close"] * df["Volume"]
-        df["AvgTO_20D"] = df["TO_D"].rolling(LOOKBACK_20D).mean()
-        df["AvgVol_20D"] = df["Volume"].rolling(LOOKBACK_20D).mean()
-        df["High_52W"] = df["High"].rolling(WINDOW_52W).max()
-        df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
-        df["EMA_200"] = df["Close"].ewm(span=200, adjust=False).mean()
-        t_list, sk = extract_realistic_darvas(df, sym)
-        all_trades.extend(t_list)
-        total_skipped_gaps += sk
+      if not df_d.empty and len(df_d) >= 260:
+        df_w = to_weekly(df_d)
+        if len(df_w) >= 45:
+          df_w["TO_W"] = df_w["Close"] * df_w["Volume"]
+          df_w["AvgTO_W8"] = df_w["TO_W"].rolling(8).mean()
+          df_w["EMA10_W"] = df_w["Close"].ewm(span=EMA_W_FAST, adjust=False).mean()
+          df_w["EMA30_W"] = df_w["Close"].ewm(span=EMA_W_SLOW, adjust=False).mean()
+          t_list, sk = extract_weekly_pp_trades(df_w, sym)
+          all_trades.extend(t_list)
+          total_skipped_gaps += sk
     except Exception:
       pass
 
