@@ -11,26 +11,27 @@ import yfinance as yf
 # ---------------- SETTINGS ----------------
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Backtest_W3L3R_LV_Darvas"
+OUTPUT_TAB = "Backtest_W3L3R_VolRetest"
 
 PERIOD = "5y"
 LOOKBACK_20D = 20
 MIN_DAILY_TO = 60_000_000          # ₹6 Cr/day turnover floor
 
 WEEKLY_PIVOT_N = 3                 # Weekly 3L + 3R
-MAX_CROSS_WAIT_DAYS = 60           # Weekly confirm ke baad max 60 trading days
+MAX_CROSS_WAIT_DAYS = 60
 
-# Low-volume Darvas Box parameters
-BOX_MIN_DAYS = 5                   # Kam se kam 5 din ka box
-BOX_MAX_DAYS = 15                  # Max 15 din ka box wait
-MAX_BOX_HEIGHT_PCT = 0.08          # Tightness: (box_high - box_low)/box_low <= 8%
-MAX_BOX_VOL_MULT = 0.85            # Box avg vol <= 0.85x 20D avg (low volume)
-BRK_VOL_MULT = 1.2                 # Box breakout din vol >= 1.2x box avg vol
+PRE_CROSS_MIN_LAG = 5              # Cross se 5-10 din pehle volume spike
+PRE_CROSS_MAX_LAG = 10
+VOL_SPIKE_LOOKBACK = 10            # Us spike din se pehle ke 10 din ka max volume
 
-MAX_GAP_UP_PCT = 0.05              # T+1 Open box_high se >5% upar ho to skip
+MAX_RETEST_WAIT_DAYS = 25
+RETEST_TOLERANCE_PCT = 0.015       # ref_high ke 1.5% zone mein retest
+MAX_RETEST_VOL_MULT = 0.90         # Low-volume retest floor
+
+MAX_GAP_UP_PCT = 0.05              # Open ref_high se >5% gap-up ho to skip
 SLIPPAGE_PCT = 0.005               # 0.5% round-trip slippage/friction
 MAX_SL_PCT = 0.06                  # Max 6% SL cap
-SL_BUFFER_PCT = 0.01
+SL_BUFFER_PCT = 0.015
 
 TRAIL_AFTER_R = 1.5
 TRAIL_FROM_PEAK_PCT = 0.08
@@ -104,6 +105,18 @@ def find_pivots(highs: np.ndarray, lows: np.ndarray, n: int = 3) -> tuple[list[i
   return sl, sh
 
 
+def has_pre_cross_volume_spike(v: np.ndarray, cross_idx: int) -> bool:
+  start_k = cross_idx - PRE_CROSS_MAX_LAG
+  end_k = cross_idx - PRE_CROSS_MIN_LAG
+  if start_k < VOL_SPIKE_LOOKBACK:
+    return False
+  for k in range(start_k, end_k + 1):
+    prev_max = float(np.max(v[k - VOL_SPIKE_LOOKBACK : k]))
+    if prev_max > 0 and v[k] > prev_max:
+      return True
+  return False
+
+
 def extract_trades(df_d: pd.DataFrame, df_w: pd.DataFrame, sym: str) -> tuple[list[dict], int]:
   wh = df_w["High"].to_numpy(dtype=float)
   wl = df_w["Low"].to_numpy(dtype=float)
@@ -131,7 +144,7 @@ def extract_trades(df_d: pd.DataFrame, df_w: pd.DataFrame, sym: str) -> tuple[li
     if p_idx < 10 or p_idx + WEEKLY_PIVOT_N >= len(df_w):
       continue
 
-    # 1) Prior weekly downtrend context (LH & LL)
+    # 1) Weekly downtrend context (LH & LL)
     prev_sh = [x for x in sh_w if x < p_idx]
     prev_sl = [x for x in sl_w if x < p_idx]
     if len(prev_sh) < 2 or len(prev_sl) < 2:
@@ -142,95 +155,83 @@ def extract_trades(df_d: pd.DataFrame, df_w: pd.DataFrame, sym: str) -> tuple[li
       continue
 
     ref_high = float(wh[p_idx])
+    base_low = float(np.min(wl[max(0, prev_sl[-1]) : p_idx + 1]))
 
     # Zero-lookahead: 3R weekly confirm ke baad hi scan start
     confirm_date = w_dates[p_idx + WEEKLY_PIVOT_N]
     start_d = int(np.searchsorted(d_dates, confirm_date, side="right"))
-    if start_d <= cooldown_until or start_d >= n_d - (BOX_MIN_DAYS + 5):
+    if start_d <= cooldown_until or start_d >= n_d - 8:
       continue
 
-    # 2) Daily cross above ref_high
+    # 2) Cross ref_high + pre-cross 5-10 day volume spike check
     cross_idx = None
-    for d in range(start_d, min(n_d - BOX_MIN_DAYS - 3, start_d + MAX_CROSS_WAIT_DAYS)):
+    for d in range(start_d, min(n_d - 5, start_d + MAX_CROSS_WAIT_DAYS)):
       if np.isnan(avg_to_d[d]) or avg_to_d[d] < MIN_DAILY_TO or to_d[d] < MIN_DAILY_TO:
         continue
-      if c[d] > ref_high:
+      if c[d] > ref_high and has_pre_cross_volume_spike(v, d):
         cross_idx = d
         break
     if cross_idx is None:
       continue
 
-    # 3) Low-volume Darvas Box formation after cross_idx -> Box High breakout
-    box_start = cross_idx + 1
-    found_trade = False
-
-    for b_end in range(box_start + BOX_MIN_DAYS - 1, min(n_d - 3, box_start + BOX_MAX_DAYS)):
-      box_h = float(np.max(h[box_start : b_end + 1]))
-      box_l = float(np.min(l[box_start : b_end + 1]))
-      if box_l <= 0:
+    # 3) Low-volume retest -> entry at ref_high on next session (r + 1)
+    entry_i = None
+    entry_px = None
+    for r in range(cross_idx + 1, min(n_d - 2, cross_idx + MAX_RETEST_WAIT_DAYS + 1)):
+      if np.isnan(avg_vol_d[r]) or avg_vol_d[r] <= 0:
+        continue
+      touched = (l[r] <= ref_high * (1.0 + RETEST_TOLERANCE_PCT)) and (c[r] >= ref_high * 0.95)
+      dry_vol = (v[r] < v[cross_idx]) and (v[r] <= MAX_RETEST_VOL_MULT * avg_vol_d[r])
+      if not (touched and dry_vol):
         continue
 
-      # Box must hold near/above ref_high and be tight
-      if box_l < ref_high * 0.94:
+      nxt = r + 1
+      if o[nxt] > ref_high * (1.0 + MAX_GAP_UP_PCT):
+        skipped_gaps += 1
+        entry_i = -1
         break
-      if (box_h - box_l) / box_l > MAX_BOX_HEIGHT_PCT:
-        continue
-
-      box_avg_vol = float(np.mean(v[box_start : b_end + 1]))
-      ref_avg_vol = float(avg_vol_d[b_end])
-      if np.isnan(ref_avg_vol) or ref_avg_vol <= 0:
-        continue
-      if box_avg_vol > MAX_BOX_VOL_MULT * ref_avg_vol:
-        continue
-
-      # 4) Breakout candle on next day(s) immediately after box
-      brk_i = b_end + 1
-      if brk_i >= n_d - 2:
+      if o[nxt] <= ref_high:
+        entry_i = nxt
+        entry_px = float(o[nxt])
         break
-      if c[brk_i] > box_h and v[brk_i] >= BRK_VOL_MULT * box_avg_vol and to_d[brk_i] >= MIN_DAILY_TO:
-        entry_i = brk_i + 1
-        entry_px = float(o[entry_i])
-        if entry_px > box_h * (1.0 + MAX_GAP_UP_PCT):
-          skipped_gaps += 1
-          found_trade = True
-          break
-
-        raw_sl = box_l * (1.0 - SL_BUFFER_PCT)
-        sl_px = max(raw_sl, entry_px * (1.0 - MAX_SL_PCT))
-        risk = entry_px - sl_px
-        if risk <= 0:
-          found_trade = True
-          break
-
-        qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
-        peak = entry_px
-        active_sl = sl_px
-        end_j = min(n_d - 1, entry_i + MAX_HOLD_DAYS)
-        exit_px = float(c[end_j])
-
-        for j in range(entry_i, end_j + 1):
-          peak = max(peak, float(h[j]))
-          if peak >= entry_px + TRAIL_AFTER_R * risk:
-            active_sl = max(active_sl, peak * (1.0 - TRAIL_FROM_PEAK_PCT))
-          if l[j] <= active_sl:
-            exit_px = active_sl
-            break
-          exit_px = float(c[j])
-
-        gross = (exit_px - entry_px) * qty
-        fee = (entry_px + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
-        trades.append({
-            "sym": sym,
-            "sl_pct": round((risk / entry_px) * 100.0, 2),
-            "gross": gross,
-            "net": gross - fee,
-        })
-        cooldown_until = end_j
-        found_trade = True
+      if l[nxt] <= ref_high:
+        entry_i = nxt
+        entry_px = ref_high
         break
 
-    if found_trade:
+    if entry_i is None or entry_i < 0 or entry_px is None or entry_i >= n_d - 1:
       continue
+
+    raw_sl = min(base_low * (1.0 - SL_BUFFER_PCT), ref_high * (1.0 - SL_BUFFER_PCT))
+    sl_px = max(raw_sl, entry_px * (1.0 - MAX_SL_PCT))
+    risk = entry_px - sl_px
+    if risk <= 0:
+      continue
+
+    qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
+    peak = entry_px
+    active_sl = sl_px
+    end_j = min(n_d - 1, entry_i + MAX_HOLD_DAYS)
+    exit_px = float(c[end_j])
+
+    for j in range(entry_i, end_j + 1):
+      peak = max(peak, float(h[j]))
+      if peak >= entry_px + TRAIL_AFTER_R * risk:
+        active_sl = max(active_sl, peak * (1.0 - TRAIL_FROM_PEAK_PCT))
+      if l[j] <= active_sl:
+        exit_px = active_sl
+        break
+      exit_px = float(c[j])
+
+    gross = (exit_px - entry_px) * qty
+    fee = (entry_px + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
+    trades.append({
+        "sym": sym,
+        "sl_pct": round((risk / entry_px) * 100.0, 2),
+        "gross": gross,
+        "net": gross - fee,
+    })
+    cooldown_until = end_j
 
   return trades, skipped_gaps
 
