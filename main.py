@@ -1,42 +1,50 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+import io
 import json
 import os
 import time
 import gspread
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Yearly_PnL_SH_3W_1.3x"
 
-PERIOD = "5y"
+TAB_1 = "Tab1_SH_Vol_Setup"
+TAB_2 = "Tab2_Approaching_SH"
+TAB_3 = "Tab3_Cross_Retest"
+
+PERIOD = "2y"
 LOOKBACK_20D = 20
-MIN_DAILY_TO = 60_000_000
-WEEKLY_PIVOT_N = 3
-MAX_CROSS_WAIT_DAYS = 65
+MIN_DAILY_TO = 60_000_000          # ₹6 Cr/day turnover floor
+
+WEEKLY_PIVOT_N = 3                 # Completed 3L + 3R weekly pivot
+SH_VOL_LOOKBACK_W = 8
+SH_VOL_MODE = "avg_mult"           # "avg_mult" (previous 8W avg * 1.3x) ya "max" (previous 8W max)
+SH_VOL_MULT = 1.3
+
+MAX_DROP_FROM_SH = 0.25            # 25% drop-cap (set None to disable)
+APPROACH_PCT = 0.05                # Tab 2: within 5% below Ref_High
+
+CROSS_LOOKBACK_DAYS = 65
 PRE_CROSS_MIN_LAG = 5
 PRE_CROSS_MAX_LAG = 10
 VOL_SPIKE_LOOKBACK = 10
-MAX_RETEST_WAIT_DAYS = 25
+
+RETEST_WINDOW_DAYS = 25
 RETEST_TOLERANCE_PCT = 0.015
 MAX_RETEST_VOL_MULT = 0.90
-MAX_GAP_UP_PCT = 0.05
-SLIPPAGE_PCT = 0.005
+
 MAX_SL_PCT = 0.06
 SL_BUFFER_PCT = 0.015
-MAX_HOLD_DAYS = 45
 TARGET_R = 2.0
-MAX_DROP_FROM_SH = 0.25
 
-# SH_3W_Avg8W_1.3x locked parameters
-SH_VOL_LOOKBACK_W = 8
-SH_VOL_MULT = 1.3
-
-CAPITAL_PER_TRADE = 100_000.0
-RISK_BUDGET_PCT = 0.01
+DELIVERY_LOOKBACK_DAYS = 3
+DELIVERY_SEARCH_CAL_DAYS = 10
 SLEEP_BETWEEN_STOCKS = 0.06
 
 NON_STOCK_KEYWORDS = (
@@ -70,15 +78,90 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
   return df
 
 
-def build_weekly(df_d: pd.DataFrame) -> pd.DataFrame:
+def build_completed_weekly(df_d: pd.DataFrame) -> pd.DataFrame:
   df_w = (
       df_d.resample("W-FRI")
       .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
       .dropna(subset=["Open", "High", "Low", "Close", "Volume"])
   )
   df_w = df_w[df_w["Volume"] > 0].copy()
+  last_bar = df_d.index[-1]
+  if len(df_w) > 0 and df_w.index[-1] > last_bar:
+    df_w = df_w.iloc[:-1].copy()
+  if len(df_w) > 0 and df_w.index[-1].weekday() == 4 and last_bar.normalize() < df_w.index[-1].normalize():
+    df_w = df_w.iloc[:-1].copy()
   df_w["EMA20_W"] = df_w["Close"].ewm(span=20, adjust=False).mean()
   return df_w
+
+
+def fetch_3d_delivery_map(symbols: set[str]) -> dict[str, float]:
+  """NSE sec_bhavdata_full se last 3 trading days ka average delivery % nikalta hai."""
+  if not symbols:
+    return {}
+
+  sess = requests.Session()
+  headers = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      "Referer": "https://www.nseindia.com/",
+      "Accept": "*/*",
+  }
+  try:
+    sess.get("https://www.nseindia.com/", headers=headers, timeout=10)
+  except Exception:
+    pass
+
+  per_sym_vals: dict[str, list[float]] = {s: [] for s in symbols}
+  days_collected = 0
+  today = datetime.now().date()
+
+  for offset in range(DELIVERY_SEARCH_CAL_DAYS):
+    if days_collected >= DELIVERY_LOOKBACK_DAYS:
+      break
+    dt = today - timedelta(days=offset)
+    if dt.weekday() >= 5:
+      continue
+    dstr = dt.strftime("%d%m%Y")
+    urls = [
+        f"https://narchives.nseindia.com/products/content/sec_bhavdata_full_{dstr}.csv",
+        f"https://archives.nseindia.com/products/content/sec_bhavdata_full_{dstr}.csv",
+    ]
+    day_df = None
+    for url in urls:
+      try:
+        resp = sess.get(url, headers=headers, timeout=12)
+        if resp.status_code == 200 and "SYMBOL" in resp.text[:300]:
+          day_df = pd.read_csv(io.StringIO(resp.text))
+          break
+      except Exception:
+        continue
+
+    if day_df is None or day_df.empty:
+      continue
+
+    day_df.columns = [c.strip().upper() for c in day_df.columns]
+    if "SERIES" in day_df.columns:
+      day_df = day_df[day_df["SERIES"].astype(str).str.strip() == "EQ"]
+    deliv_col = next((c for c in ("DELIV_PER", "DELIV_%") if c in day_df.columns), None)
+    if not deliv_col or "SYMBOL" not in day_df.columns:
+      continue
+
+    day_df["SYM_CLEAN"] = day_df["SYMBOL"].astype(str).map(clean_symbol)
+    day_df["DELIV_NUM"] = pd.to_numeric(day_df[deliv_col], errors="coerce")
+    sub = day_df[day_df["SYM_CLEAN"].isin(symbols)].dropna(subset=["DELIV_NUM"])
+    if sub.empty:
+      continue
+
+    mapped = dict(zip(sub["SYM_CLEAN"], sub["DELIV_NUM"]))
+    for s in symbols:
+      if s in mapped:
+        per_sym_vals[s].append(float(mapped[s]))
+    days_collected += 1
+
+  result: dict[str, float] = {}
+  for s, vals in per_sym_vals.items():
+    if vals:
+      result[s] = round(float(np.mean(vals[:DELIVERY_LOOKBACK_DAYS])), 2)
+  return result
 
 
 def find_pivots(highs: np.ndarray, lows: np.ndarray, n: int = 3) -> tuple[list[int], list[int]]:
@@ -89,6 +172,32 @@ def find_pivots(highs: np.ndarray, lows: np.ndarray, n: int = 3) -> tuple[list[i
     if highs[i] > np.max(highs[i - n : i]) and highs[i] >= np.max(highs[i + 1 : i + n + 1]):
       sh.append(i)
   return sl, sh
+
+
+def sh_3w_volume_check(wv: np.ndarray, p_idx: int) -> tuple[bool, float]:
+  best_ratio = 0.0
+  passed = False
+  for w_i in (p_idx - 1, p_idx, p_idx + 1):
+    if w_i < SH_VOL_LOOKBACK_W or w_i >= len(wv):
+      continue
+    prior = wv[w_i - SH_VOL_LOOKBACK_W : w_i]
+    if len(prior) == 0:
+      continue
+    if SH_VOL_MODE == "max":
+      ref = float(np.max(prior))
+      if ref > 0:
+        ratio = float(wv[w_i]) / ref
+        best_ratio = max(best_ratio, ratio)
+        if wv[w_i] > ref:
+          passed = True
+    else:
+      ref = float(np.mean(prior))
+      if ref > 0:
+        ratio = float(wv[w_i]) / ref
+        best_ratio = max(best_ratio, ratio)
+        if wv[w_i] >= ref * SH_VOL_MULT:
+          passed = True
+  return passed, round(best_ratio, 2)
 
 
 def has_pre_cross_volume_spike(v: np.ndarray, cross_idx: int) -> bool:
@@ -103,19 +212,17 @@ def has_pre_cross_volume_spike(v: np.ndarray, cross_idx: int) -> bool:
   return False
 
 
-def passes_sh_3w_avg8w(wv: np.ndarray, p_idx: int) -> bool:
-  if p_idx < SH_VOL_LOOKBACK_W + 1:
-    return False
-  for w_i in (p_idx - 1, p_idx, p_idx + 1):
-    if w_i < SH_VOL_LOOKBACK_W or w_i >= len(wv):
-      continue
-    prior = wv[w_i - SH_VOL_LOOKBACK_W : w_i]
-    if len(prior) > 0 and float(np.mean(prior)) > 0 and wv[w_i] >= float(np.mean(prior)) * SH_VOL_MULT:
-      return True
-  return False
+def tv_hyperlink(sym: str) -> str:
+  url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{sym}"
+  return f'=HYPERLINK("{url}","{sym}")'
 
 
-def extract_trades(sym: str, df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dict]:
+def scan_symbol(
+    sym: str,
+    df_d: pd.DataFrame,
+    df_w: pd.DataFrame,
+    deliv_3d: float | None,
+) -> tuple[dict | None, str | None]:
   wh = df_w["High"].to_numpy(dtype=float)
   wl = df_w["Low"].to_numpy(dtype=float)
   wc = df_w["Close"].to_numpy(dtype=float)
@@ -123,7 +230,6 @@ def extract_trades(sym: str, df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dic
   w_ema20 = df_w["EMA20_W"].to_numpy(dtype=float)
   w_dates = df_w.index
 
-  o = df_d["Open"].to_numpy(dtype=float)
   h = df_d["High"].to_numpy(dtype=float)
   l = df_d["Low"].to_numpy(dtype=float)
   c = df_d["Close"].to_numpy(dtype=float)
@@ -134,139 +240,131 @@ def extract_trades(sym: str, df_d: pd.DataFrame, df_w: pd.DataFrame) -> list[dic
   d_dates = df_d.index
 
   sl_w, sh_w = find_pivots(wh, wl, WEEKLY_PIVOT_N)
-  trades: list[dict] = []
-  cooldown_until = -1
+  if len(sh_w) < 2:
+    return None, None
+
+  p_idx = sh_w[-1]
+  prev_sh_idx = sh_w[-2]
+  if p_idx < SH_VOL_LOOKBACK_W + 2:
+    return None, None
+
+  prev_sl = [x for x in sl_w if x < p_idx]
+  if len(prev_sl) < 2:
+    return None, None
+  prev_low_idx, older_low_idx = prev_sl[-1], prev_sl[-2]
+
+  if not (wh[p_idx] < wh[prev_sh_idx] and wl[prev_low_idx] < wl[older_low_idx]):
+    return None, None
+  if not (wc[p_idx] < w_ema20[p_idx] * 1.05):
+    return None, None
+
+  vol_ok, sh_vol_ratio = sh_3w_volume_check(wv, p_idx)
+  if not vol_ok:
+    return None, None
+
+  post_sl = [x for x in sl_w if x > p_idx]
+  sweep_low = float(wl[post_sl[-1]]) if post_sl else float(np.min(wl[p_idx:]))
+  ref_high = float(wh[p_idx])
+  if ref_high <= 0:
+    return None, None
+
+  drop_pct = ((ref_high - sweep_low) / ref_high) * 100.0
+  if MAX_DROP_FROM_SH is not None and (drop_pct / 100.0) > MAX_DROP_FROM_SH:
+    return None, None
+
   n_d = len(df_d)
+  last_i = n_d - 1
+  if np.isnan(avg_to_d[last_i]) or avg_to_d[last_i] < MIN_DAILY_TO:
+    return None, None
 
-  for idx_pos in range(1, len(sh_w)):
-    p_idx = sh_w[idx_pos]
-    prev_sh_idx = sh_w[idx_pos - 1]
-    if p_idx < 10 or p_idx + WEEKLY_PIVOT_N >= len(df_w):
-      continue
+  confirm_w_idx = min(len(df_w) - 1, p_idx + WEEKLY_PIVOT_N)
+  start_d = int(np.searchsorted(d_dates, w_dates[confirm_w_idx], side="right"))
 
-    prev_sl = [x for x in sl_w if x < p_idx]
-    if len(prev_sl) < 2:
-      continue
-    prev_low_idx, older_low_idx = prev_sl[-1], prev_sl[-2]
-    if not (wh[p_idx] < wh[prev_sh_idx] and wl[prev_low_idx] < wl[older_low_idx]):
-      continue
-    if not (wc[p_idx] < w_ema20[p_idx] * 1.05):
-      continue
-    if not passes_sh_3w_avg8w(wv, p_idx):
-      continue
+  cross_idx = None
+  search_start = max(start_d, n_d - CROSS_LOOKBACK_DAYS)
+  for d in range(search_start, n_d):
+    if to_d[d] >= MIN_DAILY_TO and c[d] > ref_high and has_pre_cross_volume_spike(v, d):
+      cross_idx = d
 
-    post_sl = [x for x in sl_w if x > p_idx and x + WEEKLY_PIVOT_N < len(df_w)]
-    if not post_sl:
-      continue
-    sweep_low_idx = post_sl[0]
-    if not (wl[sweep_low_idx] < wl[prev_low_idx] and wc[sweep_low_idx] > wl[prev_low_idx]):
-      continue
+  last_close = float(c[last_i])
+  dist_to_sh_pct = ((ref_high - last_close) / ref_high) * 100.0
 
-    ref_high = float(wh[p_idx])
-    sweep_low = float(wl[sweep_low_idx])
-    if ref_high <= 0 or (ref_high - sweep_low) / ref_high > MAX_DROP_FROM_SH:
-      continue
+  raw_sl = min(sweep_low * (1.0 - SL_BUFFER_PCT), ref_high * (1.0 - SL_BUFFER_PCT))
+  sl_px = max(raw_sl, ref_high * (1.0 - MAX_SL_PCT))
+  risk = max(ref_high - sl_px, 0.01)
+  tgt_2r = ref_high + TARGET_R * risk
+  deliv_str = "N/A" if deliv_3d is None else f"{deliv_3d:.2f}"
 
-    confirm_w_idx = max(p_idx, sweep_low_idx) + WEEKLY_PIVOT_N
-    start_d = int(np.searchsorted(d_dates, w_dates[confirm_w_idx], side="right"))
-    if start_d <= cooldown_until or start_d >= n_d - 8:
-      continue
-
-    cross_idx = None
-    for d in range(start_d, min(n_d - 5, start_d + MAX_CROSS_WAIT_DAYS)):
-      if np.isnan(avg_to_d[d]) or avg_to_d[d] < MIN_DAILY_TO or to_d[d] < MIN_DAILY_TO:
-        continue
-      if c[d] > ref_high and has_pre_cross_volume_spike(v, d):
-        cross_idx = d
-        break
-    if cross_idx is None:
-      continue
-
-    entry_i, entry_px = None, None
-    for r in range(cross_idx + 1, min(n_d - 2, cross_idx + MAX_RETEST_WAIT_DAYS + 1)):
-      if np.isnan(avg_vol_d[r]) or avg_vol_d[r] <= 0:
-        continue
-      touched = (l[r] <= ref_high * (1.0 + RETEST_TOLERANCE_PCT)) and (c[r] >= ref_high * 0.95)
-      dry_vol = (v[r] < v[cross_idx]) and (v[r] <= MAX_RETEST_VOL_MULT * avg_vol_d[r])
-      if not (touched and dry_vol):
-        continue
-
-      nxt = r + 1
-      if o[nxt] > ref_high * (1.0 + MAX_GAP_UP_PCT):
-        entry_i = -1
-        break
-      if o[nxt] <= ref_high:
-        entry_i, entry_px = nxt, float(o[nxt])
-        break
-      if l[nxt] <= ref_high:
-        entry_i, entry_px = nxt, ref_high
-        break
-
-    if entry_i is None or entry_i < 0 or entry_px is None or entry_i >= n_d - 1:
-      continue
-
-    raw_sl = min(sweep_low * (1.0 - SL_BUFFER_PCT), ref_high * (1.0 - SL_BUFFER_PCT))
-    sl_px = max(raw_sl, entry_px * (1.0 - MAX_SL_PCT))
-    risk = entry_px - sl_px
-    if risk <= 0:
-      continue
-
-    qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
-    tgt_px = entry_px + TARGET_R * risk
-    end_j = min(n_d - 1, entry_i + MAX_HOLD_DAYS)
-    exit_px = float(c[end_j])
-
-    for j in range(entry_i, end_j + 1):
-      if l[j] <= sl_px:
-        exit_px = sl_px
-        break
-      if h[j] >= tgt_px:
-        exit_px = tgt_px
-        break
-      exit_px = float(c[j])
-
-    gross = (exit_px - entry_px) * qty
-    fee = (entry_px + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
-    trades.append({
-        "Symbol": sym,
-        "Year": int(d_dates[entry_i].year),
-        "Entry_Date": d_dates[entry_i],
-        "Gross": gross,
-        "Net": gross - fee,
-    })
-    cooldown_until = end_j
-
-  return trades
-
-
-def summarize_group(label: str, g: pd.DataFrame) -> dict:
-  n_arr = g["Net"].to_numpy(dtype=float)
-  g_arr = g["Gross"].to_numpy(dtype=float)
-  wins = int(np.sum(n_arr > 0))
-  gp = float(np.sum(n_arr[n_arr > 0])) if np.any(n_arr > 0) else 0.0
-  gl = abs(float(np.sum(n_arr[n_arr < 0]))) if np.any(n_arr < 0) else 0.0
-  cum = np.cumsum(n_arr)
-  max_dd = float(np.min(cum - np.maximum.accumulate(cum))) if len(cum) else 0.0
-  return {
-      "Year": label,
-      "Trades": len(g),
-      "Win_%": round((wins / len(g)) * 100.0, 1) if len(g) else 0.0,
-      "Gross_PnL_Rs": round(float(np.sum(g_arr)), 0),
-      "Net_PnL_Rs": round(float(np.sum(n_arr)), 0),
-      "PF": round(gp / gl, 2) if gl > 0 else np.inf,
-      "Max_DD_Rs": round(max_dd, 0),
+  base_row = {
+      "Symbol": sym,
+      "SH_Date": str(w_dates[p_idx].date()),
+      "Ref_High": round(ref_high, 2),
+      "Last_Close": round(last_close, 2),
+      "Dist_SH_%": round(dist_to_sh_pct, 2),
+      "SH_Drop_%": round(drop_pct, 2),
+      "SH_Vol_x": sh_vol_ratio,
+      "Avg_TO_Cr": round(float(avg_to_d[last_i]) / 1e7, 2),
+      "Del_3D_%": deliv_str,
+      "SL_Ref": round(sl_px, 2),
+      "Tgt_2R_Ref": round(tgt_2r, 2),
   }
 
+  # Tab 3: Crossed Ref_High and currently in retest window
+  if cross_idx is not None and (last_i - cross_idx) <= RETEST_WINDOW_DAYS:
+    vol_ratio = round(float(v[last_i] / avg_vol_d[last_i]), 2) if avg_vol_d[last_i] > 0 else 0.0
+    in_retest_zone = (l[last_i] <= ref_high * (1.0 + RETEST_TOLERANCE_PCT)) and (c[last_i] >= ref_high * 0.95)
+    dry_now = (v[last_i] < v[cross_idx]) and (vol_ratio <= MAX_RETEST_VOL_MULT)
+    row = dict(base_row)
+    row.update({
+        "Cross_Date": str(d_dates[cross_idx].date()),
+        "Days_Since_Cross": int(last_i - cross_idx),
+        "Last_Vol_x": vol_ratio,
+        "Retest_State": "DRY_RETEST_READY" if (in_retest_zone and dry_now) else ("IN_ZONE" if in_retest_zone else "ABOVE_WATCH"),
+        "Chart": tv_hyperlink(sym),
+    })
+    return row, TAB_3
 
-def main():
+  # Tab 2: Mur kar Ref_High ke paas aa gaya
+  if last_close <= ref_high and dist_to_sh_pct <= (APPROACH_PCT * 100.0):
+    row = dict(base_row)
+    row["Status"] = "APPROACHING_SH"
+    row["Chart"] = tv_hyperlink(sym)
+    return row, TAB_2
+
+  # Tab 1: Valid SH + Vol setup
+  if last_close <= ref_high:
+    row = dict(base_row)
+    row["Status"] = "SH_VOL_SETUP"
+    row["Chart"] = tv_hyperlink(sym)
+    return row, TAB_1
+
+  return None, None
+
+
+def write_tab(sh: gspread.Spreadsheet, title: str, rows: list[dict]) -> None:
+  titles = [w.title for w in sh.worksheets()]
+  ws = sh.worksheet(title) if title in titles else sh.add_worksheet(title, max(50, len(rows) + 10), 18)
+  ws.clear()
+  if not rows:
+    ws.update(range_name="A1", values=[["Status"], ["No matching stocks today"]], value_input_option="USER_ENTERED")
+    return
+  df = pd.DataFrame(rows).sort_values("Dist_SH_%" if "Dist_SH_%" in rows[0] else "Symbol")
+  ws.update(
+      range_name="A1",
+      values=[df.columns.tolist()] + df.astype(str).values.tolist(),
+      value_input_option="USER_ENTERED",
+  )
+
+
+def main() -> None:
   gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_KEY"]))
   sh = gc.open(SHEET_NAME)
   raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
   stocks = list(dict.fromkeys([clean_symbol(s) for s in raw if is_equity_stock(s)]))
-  print(f"Loaded {len(stocks)} stocks", flush=True)
 
-  all_trades: list[dict] = []
+  candidates: list[tuple[str, pd.DataFrame, pd.DataFrame]] = []
   t0 = time.time()
+
   for i, sym in enumerate(stocks, start=1):
     try:
       df_d = normalize_ohlcv(
@@ -275,39 +373,35 @@ def main():
               auto_adjust=False, progress=False, threads=False, timeout=15,
           )
       )
-      if not df_d.empty and len(df_d) >= 260:
+      if not df_d.empty and len(df_d) >= 160:
         df_d["TO_D"] = df_d["Close"] * df_d["Volume"]
         df_d["Vol_20D"] = df_d["Volume"].rolling(LOOKBACK_20D).mean()
         df_d["TO_20D"] = df_d["TO_D"].rolling(LOOKBACK_20D).mean()
-        df_w = build_weekly(df_d)
-        if len(df_w) >= 35:
-          all_trades.extend(extract_trades(sym, df_d, df_w))
+        df_w = build_completed_weekly(df_d)
+        if len(df_w) >= 20:
+          candidates.append((sym, df_d, df_w))
     except Exception:
       pass
-    if i % 100 == 0 or i == len(stocks):
-      print(f"Downloaded: {i}/{len(stocks)} | Trades: {len(all_trades)} ({round(time.time()-t0,1)}s)", flush=True)
+    if i % 200 == 0 or i == len(stocks):
+      print(f"Downloaded {i}/{len(stocks)} ({round(time.time()-t0,1)}s)", flush=True)
     time.sleep(SLEEP_BETWEEN_STOCKS)
 
-  if not all_trades:
-    print("No trades found.")
-    return
+  deliv_map = fetch_3d_delivery_map({s for s, _, _ in candidates})
 
-  df_t = pd.DataFrame(all_trades).sort_values("Entry_Date")
-  rows = [summarize_group(str(yr), grp) for yr, grp in df_t.groupby("Year")]
-  rows.append(summarize_group("TOTAL", df_t))
+  t1, t2, t3 = [], [], []
+  for sym, df_d, df_w in candidates:
+    row, target_tab = scan_symbol(sym, df_d, df_w, deliv_map.get(sym))
+    if target_tab == TAB_1 and row:
+      t1.append(row)
+    elif target_tab == TAB_2 and row:
+      t2.append(row)
+    elif target_tab == TAB_3 and row:
+      t3.append(row)
 
-  df_out = pd.DataFrame(rows)
-  print("\n" + df_out.to_string(index=False), flush=True)
-
-  titles = [w.title for w in sh.worksheets()]
-  ws = sh.worksheet(OUTPUT_TAB) if OUTPUT_TAB in titles else sh.add_worksheet(OUTPUT_TAB, 20, 10)
-  ws.clear()
-  ws.update(
-      range_name="A1",
-      values=[df_out.columns.tolist()] + df_out.astype(str).values.tolist(),
-      value_input_option="USER_ENTERED",
-  )
-  print(f"Updated tab: {OUTPUT_TAB}", flush=True)
+  write_tab(sh, TAB_1, t1)
+  write_tab(sh, TAB_2, t2)
+  write_tab(sh, TAB_3, t3)
+  print(f"Done -> {TAB_1}: {len(t1)}, {TAB_2}: {len(t2)}, {TAB_3}: {len(t3)}", flush=True)
 
 
 if __name__ == "__main__":
