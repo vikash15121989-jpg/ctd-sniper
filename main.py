@@ -10,7 +10,7 @@ import yfinance as yf
 
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Backtest_W3L3R_DropSweep"
+OUTPUT_TAB = "Backtest_W3L3R_SH_Vol"
 
 PERIOD = "5y"
 LOOKBACK_20D = 20
@@ -29,10 +29,10 @@ MAX_SL_PCT = 0.06
 SL_BUFFER_PCT = 0.015
 MAX_HOLD_DAYS = 45
 TARGET_R = 2.0
+MAX_DROP_FROM_SH = 0.25
+
 CAPITAL_PER_TRADE = 100_000.0
 RISK_BUDGET_PCT = 0.01
-
-DROP_CAPS = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50)
 SLEEP_BETWEEN_STOCKS = 0.06
 
 NON_STOCK_KEYWORDS = (
@@ -99,9 +99,43 @@ def has_pre_cross_volume_spike(v: np.ndarray, cross_idx: int) -> bool:
   return False
 
 
-def simulate_cap(
+def passes_sh_volume_filter(
+    wv: np.ndarray,
+    p_idx: int,
+    mode: str,
+    lookback_w: int,
+    mult: float = 1.0,
+) -> bool:
+  if mode == "none":
+    return True
+  if p_idx < lookback_w + 1:
+    return False
+
+  if mode == "candle_max":
+    prior = wv[p_idx - lookback_w : p_idx]
+    return len(prior) > 0 and float(np.max(prior)) > 0 and wv[p_idx] > float(np.max(prior)) * mult
+
+  weeks_to_check = [p_idx - 1, p_idx, p_idx + 1]
+  for w_i in weeks_to_check:
+    if w_i < lookback_w or w_i >= len(wv):
+      continue
+    prior = wv[w_i - lookback_w : w_i]
+    if len(prior) == 0:
+      continue
+    if mode == "win_max" and float(np.max(prior)) > 0 and wv[w_i] > float(np.max(prior)) * mult:
+      return True
+    if mode == "win_avg" and float(np.mean(prior)) > 0 and wv[w_i] >= float(np.mean(prior)) * mult:
+      return True
+  return False
+
+
+def simulate_variant(
     stock_frames: list[tuple[str, pd.DataFrame, pd.DataFrame]],
-    max_drop_from_sh: float,
+    *,
+    name: str,
+    mode: str,
+    lookback_w: int = 0,
+    mult: float = 1.0,
 ) -> dict:
   trades: list[dict] = []
   skipped_gaps = 0
@@ -110,6 +144,7 @@ def simulate_cap(
     wh = df_w["High"].to_numpy(dtype=float)
     wl = df_w["Low"].to_numpy(dtype=float)
     wc = df_w["Close"].to_numpy(dtype=float)
+    wv = df_w["Volume"].to_numpy(dtype=float)
     w_ema20 = df_w["EMA20_W"].to_numpy(dtype=float)
     w_dates = df_w.index
 
@@ -142,6 +177,9 @@ def simulate_cap(
       if not (wc[p_idx] < w_ema20[p_idx] * 1.05):
         continue
 
+      if not passes_sh_volume_filter(wv, p_idx, mode, lookback_w, mult):
+        continue
+
       post_sl = [x for x in sl_w if x > p_idx and x + WEEKLY_PIVOT_N < len(df_w)]
       if not post_sl:
         continue
@@ -151,11 +189,7 @@ def simulate_cap(
 
       ref_high = float(wh[p_idx])
       sweep_low = float(wl[sweep_low_idx])
-      if ref_high <= 0:
-        continue
-
-      drop_from_sh = (ref_high - sweep_low) / ref_high
-      if drop_from_sh > max_drop_from_sh:
+      if ref_high <= 0 or (ref_high - sweep_low) / ref_high > MAX_DROP_FROM_SH:
         continue
 
       confirm_w_idx = max(p_idx, sweep_low_idx) + WEEKLY_PIVOT_N
@@ -228,8 +262,7 @@ def simulate_cap(
 
   if not trades:
     return {
-        "Cap": f"<= {int(max_drop_from_sh*100)}%",
-        "Trades": 0, "Skipped_Gaps": skipped_gaps, "Avg_SL_%": 0.0,
+        "Variant": name, "Trades": 0, "Skipped_Gaps": skipped_gaps, "Avg_SL_%": 0.0,
         "Win_%": 0.0, "Gross_PnL_Rs": 0.0, "Net_PnL_Rs": 0.0, "PF": 0.0, "Max_DD_Rs": 0.0,
     }
 
@@ -242,7 +275,7 @@ def simulate_cap(
   max_dd = float(np.min(cum - np.maximum.accumulate(cum)))
 
   return {
-      "Cap": f"<= {int(max_drop_from_sh*100)}%",
+      "Variant": name,
       "Trades": len(trades),
       "Skipped_Gaps": skipped_gaps,
       "Avg_SL_%": round(float(np.mean([t["sl_pct"] for t in trades])), 2),
@@ -284,7 +317,15 @@ def main():
       print(f"Downloaded: {i}/{len(stocks)} ({round(time.time()-t0,1)}s)", flush=True)
     time.sleep(SLEEP_BETWEEN_STOCKS)
 
-  rows = [simulate_cap(stock_frames, cap) for cap in DROP_CAPS]
+  variants = [
+      ("Base_Drop25",        dict(mode="none")),
+      ("SH_Vol_Max4W",       dict(mode="candle_max", lookback_w=4, mult=1.0)),
+      ("SH_Vol_Max8W",       dict(mode="candle_max", lookback_w=8, mult=1.0)),
+      ("SH_3W_Max6W",        dict(mode="win_max",    lookback_w=6, mult=1.0)),
+      ("SH_3W_Avg8W_1.3x",   dict(mode="win_avg",    lookback_w=8, mult=1.3)),
+  ]
+
+  rows = [simulate_variant(stock_frames, name=name, **kw) for name, kw in variants]
   df_out = pd.DataFrame(rows)
   print("\n" + df_out.to_string(index=False), flush=True)
 
