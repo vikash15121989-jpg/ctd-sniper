@@ -8,14 +8,12 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-# Base script se same constants rakho; sirf yeh flags ablation ke liye add kiye hain
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Filter_Ablation"
+OUTPUT_TAB = "Exit_Tune_2R"
 
 PERIOD = "5y"
 LOOKBACK_20D = 20
-MIN_DAILY_TO = 60_000_000
 WEEKLY_PIVOT_N = 3
 MAX_CROSS_WAIT_DAYS = 60
 PRE_CROSS_MIN_LAG = 5
@@ -28,8 +26,6 @@ MAX_GAP_UP_PCT = 0.05
 SLIPPAGE_PCT = 0.005
 MAX_SL_PCT = 0.06
 SL_BUFFER_PCT = 0.015
-TRAIL_AFTER_R = 1.5
-TRAIL_FROM_PEAK_PCT = 0.08
 MAX_HOLD_DAYS = 45
 CAPITAL_PER_TRADE = 100_000.0
 RISK_BUDGET_PCT = 0.01
@@ -98,13 +94,13 @@ def has_pre_cross_volume_spike(v: np.ndarray, cross_idx: int) -> bool:
   return False
 
 
-def simulate_variant(
+def run_variant(
     stock_frames: list[tuple[str, pd.DataFrame, pd.DataFrame]],
     *,
-    require_lh_ll: bool = True,
-    require_pre_spike: bool = True,
-    require_dry_retest: bool = True,
-    exit_mode: str = "trail",  # "trail" | "fixed_2r" | "fixed_2_5r"
+    min_daily_to: float,
+    target_r: float,
+    be_trigger_r: float | None = None,
+    partial_1_5r: bool = False,
 ) -> dict:
   trades: list[dict] = []
 
@@ -134,16 +130,15 @@ def simulate_variant(
         continue
       prev_sh = [x for x in sh_w if x < p_idx]
       prev_sl = [x for x in sl_w if x < p_idx]
-      if require_lh_ll:
-        if len(prev_sh) < 2 or len(prev_sl) < 2:
-          continue
-        if not (wh[prev_sh[-1]] < wh[prev_sh[-2]] and wl[prev_sl[-1]] < wl[prev_sl[-2]]):
-          continue
-        if not (wc[p_idx] < w_ema20[p_idx] * 1.05):
-          continue
+      if len(prev_sh) < 2 or len(prev_sl) < 2:
+        continue
+      if not (wh[prev_sh[-1]] < wh[prev_sh[-2]] and wl[prev_sl[-1]] < wl[prev_sl[-2]]):
+        continue
+      if not (wc[p_idx] < w_ema20[p_idx] * 1.05):
+        continue
 
       ref_high = float(wh[p_idx])
-      base_low = float(np.min(wl[max(0, prev_sl[-1] if prev_sl else 0) : p_idx + 1]))
+      base_low = float(np.min(wl[max(0, prev_sl[-1]) : p_idx + 1]))
 
       confirm_date = w_dates[p_idx + WEEKLY_PIVOT_N]
       start_d = int(np.searchsorted(d_dates, confirm_date, side="right"))
@@ -152,9 +147,9 @@ def simulate_variant(
 
       cross_idx = None
       for d in range(start_d, min(n_d - 5, start_d + MAX_CROSS_WAIT_DAYS)):
-        if np.isnan(avg_to_d[d]) or avg_to_d[d] < MIN_DAILY_TO or to_d[d] < MIN_DAILY_TO:
+        if np.isnan(avg_to_d[d]) or avg_to_d[d] < min_daily_to or to_d[d] < min_daily_to:
           continue
-        if c[d] > ref_high and (not require_pre_spike or has_pre_cross_volume_spike(v, d)):
+        if c[d] > ref_high and has_pre_cross_volume_spike(v, d):
           cross_idx = d
           break
       if cross_idx is None:
@@ -165,7 +160,7 @@ def simulate_variant(
         if np.isnan(avg_vol_d[r]) or avg_vol_d[r] <= 0:
           continue
         touched = (l[r] <= ref_high * (1.0 + RETEST_TOLERANCE_PCT)) and (c[r] >= ref_high * 0.95)
-        dry_vol = True if not require_dry_retest else ((v[r] < v[cross_idx]) and (v[r] <= MAX_RETEST_VOL_MULT * avg_vol_d[r]))
+        dry_vol = (v[r] < v[cross_idx]) and (v[r] <= MAX_RETEST_VOL_MULT * avg_vol_d[r])
         if not (touched and dry_vol):
           continue
 
@@ -189,35 +184,48 @@ def simulate_variant(
       if risk <= 0:
         continue
 
-      qty = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
-      peak = entry_px
+      qty_total = (CAPITAL_PER_TRADE * RISK_BUDGET_PCT) / risk
+      qty_rem = qty_total
       active_sl = sl_px
+      realized_gross = 0.0
+      realized_fee = 0.0
+      took_partial = False
+      tgt_px = entry_px + target_r * risk
+      be_px = entry_px + (be_trigger_r * risk if be_trigger_r is not None else 0.0)
       end_j = min(n_d - 1, entry_i + MAX_HOLD_DAYS)
-      exit_px = float(c[end_j])
-      target_r = 2.0 if exit_mode == "fixed_2r" else (2.5 if exit_mode == "fixed_2_5r" else None)
 
       for j in range(entry_i, end_j + 1):
-        if target_r is not None:
-          tgt_px = entry_px + target_r * risk
-          if l[j] <= sl_px:
-            exit_px = sl_px
-            break
-          if h[j] >= tgt_px:
-            exit_px = tgt_px
-            break
-          exit_px = float(c[j])
-        else:
-          peak = max(peak, float(h[j]))
-          if peak >= entry_px + TRAIL_AFTER_R * risk:
-            active_sl = max(active_sl, peak * (1.0 - TRAIL_FROM_PEAK_PCT))
-          if l[j] <= active_sl:
-            exit_px = active_sl
-            break
-          exit_px = float(c[j])
+        if l[j] <= active_sl:
+          exit_px = active_sl
+          realized_gross += (exit_px - entry_px) * qty_rem
+          realized_fee += (entry_px + exit_px) * qty_rem * (SLIPPAGE_PCT / 2.0)
+          qty_rem = 0.0
+          break
 
-      gross = (exit_px - entry_px) * qty
-      fee = (entry_px + exit_px) * qty * (SLIPPAGE_PCT / 2.0)
-      trades.append({"gross": gross, "net": gross - fee})
+        if partial_1_5r and (not took_partial) and h[j] >= entry_px + 1.5 * risk:
+          p_px = entry_px + 1.5 * risk
+          p_qty = qty_total * 0.5
+          realized_gross += (p_px - entry_px) * p_qty
+          realized_fee += (entry_px + p_px) * p_qty * (SLIPPAGE_PCT / 2.0)
+          qty_rem -= p_qty
+          took_partial = True
+          active_sl = max(active_sl, entry_px)
+
+        if be_trigger_r is not None and h[j] >= be_px:
+          active_sl = max(active_sl, entry_px)
+
+        if h[j] >= tgt_px:
+          realized_gross += (tgt_px - entry_px) * qty_rem
+          realized_fee += (entry_px + tgt_px) * qty_rem * (SLIPPAGE_PCT / 2.0)
+          qty_rem = 0.0
+          break
+
+      if qty_rem > 0:
+        exit_px = float(c[end_j])
+        realized_gross += (exit_px - entry_px) * qty_rem
+        realized_fee += (entry_px + exit_px) * qty_rem * (SLIPPAGE_PCT / 2.0)
+
+      trades.append({"gross": realized_gross, "net": realized_gross - realized_fee})
       cooldown_until = end_j
 
   if not trades:
@@ -241,7 +249,6 @@ def main():
   raw = sh.worksheet(WATCHLIST_TAB).col_values(1)
   stocks = list(dict.fromkeys([clean_symbol(s) for s in raw if is_equity_stock(s)]))
 
-  # Data ek hi baar download karo taaki 6 variants fast chal sakein
   stock_frames = []
   t0 = time.time()
   for i, sym in enumerate(stocks, start=1):
@@ -263,17 +270,17 @@ def main():
     time.sleep(0.05)
 
   variants = [
-      ("Baseline_VolRetest", dict(require_lh_ll=True, require_pre_spike=True, require_dry_retest=True, exit_mode="trail")),
-      ("No_LH_LL_Filter", dict(require_lh_ll=False, require_pre_spike=True, require_dry_retest=True, exit_mode="trail")),
-      ("No_PreCross_Spike", dict(require_lh_ll=True, require_pre_spike=False, require_dry_retest=True, exit_mode="trail")),
-      ("No_Dry_Retest_Vol", dict(require_lh_ll=True, require_pre_spike=True, require_dry_retest=False, exit_mode="trail")),
-      ("Exit_Fixed_2R", dict(require_lh_ll=True, require_pre_spike=True, require_dry_retest=True, exit_mode="fixed_2r")),
-      ("Exit_Fixed_2_5R", dict(require_lh_ll=True, require_pre_spike=True, require_dry_retest=True, exit_mode="fixed_2_5r")),
+      ("Base_2R_TO6Cr",      dict(min_daily_to=60_000_000,  target_r=2.0, be_trigger_r=None, partial_1_5r=False)),
+      ("BE_1.5R_Tgt2R_6Cr",  dict(min_daily_to=60_000_000,  target_r=2.0, be_trigger_r=1.5,  partial_1_5r=False)),
+      ("Part1.5R_Tgt2.5_6Cr",dict(min_daily_to=60_000_000,  target_r=2.5, be_trigger_r=None, partial_1_5r=True)),
+      ("Base_2R_TO10Cr",     dict(min_daily_to=100_000_000, target_r=2.0, be_trigger_r=None, partial_1_5r=False)),
+      ("BE_1.5R_Tgt2R_10Cr", dict(min_daily_to=100_000_000, target_r=2.0, be_trigger_r=1.5,  partial_1_5r=False)),
+      ("Base_2R_TO15Cr",     dict(min_daily_to=150_000_000, target_r=2.0, be_trigger_r=None, partial_1_5r=False)),
   ]
 
   rows = []
   for name, kw in variants:
-    res = simulate_variant(stock_frames, **kw)
+    res = run_variant(stock_frames, **kw)
     res["Variant"] = name
     rows.append(res)
 
