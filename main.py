@@ -10,7 +10,7 @@ import yfinance as yf
 
 SHEET_NAME = "CTD_Sniper"
 WATCHLIST_TAB = "Watchlist"
-OUTPUT_TAB = "Backtest_W3L3R_DropCap_2R"
+OUTPUT_TAB = "Backtest_W3L3R_DropSweep"
 
 PERIOD = "5y"
 LOOKBACK_20D = 20
@@ -32,8 +32,7 @@ TARGET_R = 2.0
 CAPITAL_PER_TRADE = 100_000.0
 RISK_BUDGET_PCT = 0.01
 
-DROP_CAPS = (0.25, 0.20)  # 25% aur 20% max drop from SH to sweep low
-
+DROP_CAPS = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50)
 SLEEP_BETWEEN_STOCKS = 0.06
 
 NON_STOCK_KEYWORDS = (
@@ -155,7 +154,6 @@ def simulate_cap(
       if ref_high <= 0:
         continue
 
-      # Naya filter: SH se post-low tak drop 20-25% cap ke andar ho
       drop_from_sh = (ref_high - sweep_low) / ref_high
       if drop_from_sh > max_drop_from_sh:
         continue
@@ -230,7 +228,7 @@ def simulate_cap(
 
   if not trades:
     return {
-        "Variant": f"DropCap_{int(max_drop_from_sh*100)}pct",
+        "Cap": f"<= {int(max_drop_from_sh*100)}%",
         "Trades": 0, "Skipped_Gaps": skipped_gaps, "Avg_SL_%": 0.0,
         "Win_%": 0.0, "Gross_PnL_Rs": 0.0, "Net_PnL_Rs": 0.0, "PF": 0.0, "Max_DD_Rs": 0.0,
     }
@@ -244,7 +242,7 @@ def simulate_cap(
   max_dd = float(np.min(cum - np.maximum.accumulate(cum)))
 
   return {
-      "Variant": f"DropCap_{int(max_drop_from_sh*100)}pct",
+      "Cap": f"<= {int(max_drop_from_sh*100)}%",
       "Trades": len(trades),
       "Skipped_Gaps": skipped_gaps,
       "Avg_SL_%": round(float(np.mean([t["sl_pct"] for t in trades])), 2),
